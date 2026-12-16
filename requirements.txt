@@ -4,3 +4,4 @@ pandapower>=2.14          # IEC 60909 short-circuit adapter
 PySide6>=6.5              # desktop GUI (Qt)
 matplotlib>=3.7           # voltage / unbalance profile plots
 numpy>=1.24               # symmetrical components, fault-domain math
+openpyxl>=3.1              # structured-file (.xlsx) feeder import

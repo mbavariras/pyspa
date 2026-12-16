@@ -1,0 +1,265 @@
+"""Structured-file import for PySPA.
+
+Whole-feeder import: read a feeder described in a spreadsheet and *transpile it to
+OpenDSS*, so the imported network is an ordinary OpenDSS model — Path 1 is
+preserved (OpenDSS stays the one canonical model), and every downstream analysis
+(faults, scenarios, proposals) works unchanged because the feeder has a real
+`.dss` path.
+
+Data overlay: apply supplementary data (e.g. conductor current ratings) from a
+spreadsheet onto an already-loaded feeder.
+
+Excel is the first format; the reader produces a plain `spec` dict, so CSV/JSON
+readers can be added later by producing the same spec.
+
+Excel schema (sheet names are case-insensitive; unknown columns are ignored):
+
+  Source  (one row)  : bus, kv, [pu=1.0], [mvasc3], [mvasc1], [x1r1=4], [x0r0=3]
+  Lines              : name, bus1, bus2, [phases=3], [nodes], length, [units=m],
+                       r1, x1, [r0], [x0], [c1=0], [c0=0], [normamps], [emergamps]
+  Loads              : name, bus, [phases=3], [nodes], [kv], kw, [kvar=0],
+                       [conn=wye], [model=1]
+  Buses   (optional) : name, [x], [y], [kv]
+  Ratings (optional) : line, normamps, [emergamps]        # overlay data
+
+`nodes` is an OpenDSS node spec like "1.2.3" or "3" (single-phase C); if omitted
+it defaults to 1..phases. Impedances r1/x1/r0/x0 are per `units` length (ohms);
+c1/c0 are nF per length. Base kV is line-to-line.
+"""
+from __future__ import annotations
+import math
+import os
+
+try:                       # installed as a package
+    from pyspa.model import Feeder
+except ImportError:        # run in place
+    from model import Feeder
+
+
+# ---- low-level helpers ------------------------------------------------------
+def _num(v, default=0.0):
+    try:
+        if v is None or v == "":
+            return float(default)
+        return float(v)
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def _str(v, default=""):
+    return str(v).strip() if v is not None else default
+
+
+def _sheet_rows(ws):
+    """Yield each data row of a worksheet as a dict keyed by lowercased header."""
+    rows = list(ws.iter_rows(values_only=True))
+    if not rows:
+        return
+    headers = [(_str(h).lower() if h is not None else "") for h in rows[0]]
+    for r in rows[1:]:
+        if r is None or all(c is None or _str(c) == "" for c in r):
+            continue
+        yield {headers[i]: r[i] for i in range(min(len(headers), len(r)))}
+
+
+def _nodes(row, phases):
+    n = _str(row.get("nodes"))
+    if n:
+        return n
+    return ".".join(str(i) for i in range(1, int(phases) + 1))
+
+
+# ---- Excel -> spec ----------------------------------------------------------
+def read_excel_feeder(path: str) -> dict:
+    """Parse an .xlsx feeder workbook into a plain spec dict."""
+    import openpyxl
+    wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
+    sheets = {name.lower(): wb[name] for name in wb.sheetnames}
+
+    def rows(name):
+        return list(_sheet_rows(sheets[name])) if name in sheets else []
+
+    src_rows = rows("source")
+    if not src_rows:
+        raise ValueError("workbook has no 'Source' sheet (need bus, kv)")
+    s = src_rows[0]
+    source = {
+        "bus": _str(s.get("bus")), "kv": _num(s.get("kv")),
+        "pu": _num(s.get("pu"), 1.0),
+        "mvasc3": _num(s.get("mvasc3"), 0.0), "mvasc1": _num(s.get("mvasc1"), 0.0),
+        "x1r1": _num(s.get("x1r1"), 4.0), "x0r0": _num(s.get("x0r0"), 3.0),
+    }
+    if not source["bus"] or source["kv"] <= 0:
+        raise ValueError("Source sheet needs a bus name and a positive kv")
+
+    lines = []
+    for r in rows("lines"):
+        nm = _str(r.get("name"))
+        if not nm:
+            continue
+        ph = int(_num(r.get("phases"), 3))
+        lines.append({
+            "name": nm, "bus1": _str(r.get("bus1")), "bus2": _str(r.get("bus2")),
+            "phases": ph, "nodes": _nodes(r, ph),
+            "length": _num(r.get("length"), 1.0), "units": _str(r.get("units"), "m"),
+            "r1": _num(r.get("r1")), "x1": _num(r.get("x1")),
+            "r0": _num(r.get("r0"), _num(r.get("r1"))),
+            "x0": _num(r.get("x0"), _num(r.get("x1"))),
+            "c1": _num(r.get("c1"), 0.0), "c0": _num(r.get("c0"), 0.0),
+            "normamps": _num(r.get("normamps"), 0.0),
+            "emergamps": _num(r.get("emergamps"), 0.0),
+        })
+
+    loads = []
+    for r in rows("loads"):
+        nm = _str(r.get("name"))
+        if not nm:
+            continue
+        ph = int(_num(r.get("phases"), 3))
+        loads.append({
+            "name": nm, "bus": _str(r.get("bus")), "phases": ph,
+            "nodes": _nodes(r, ph), "kv": _num(r.get("kv"), 0.0),
+            "kw": _num(r.get("kw")), "kvar": _num(r.get("kvar"), 0.0),
+            "conn": _str(r.get("conn"), "wye"), "model": int(_num(r.get("model"), 1)),
+        })
+
+    coords, bus_kv = {}, {}
+    for r in rows("buses"):
+        nm = _str(r.get("name")).lower()
+        if not nm:
+            continue
+        if r.get("x") is not None or r.get("y") is not None:
+            coords[nm] = (_num(r.get("x")), _num(r.get("y")))
+        if _num(r.get("kv")) > 0:
+            bus_kv[nm] = _num(r.get("kv"))
+
+    ratings = {}
+    for r in rows("ratings"):
+        ln = _str(r.get("line"))
+        if ln:
+            ratings[ln.lower()] = (_num(r.get("normamps")), _num(r.get("emergamps")))
+
+    name = os.path.splitext(os.path.basename(path))[0]
+    name = "".join(c if c.isalnum() else "_" for c in name) or "imported"
+    return {"name": name, "source": source, "lines": lines, "loads": loads,
+            "coords": coords, "bus_kv": bus_kv, "ratings": ratings}
+
+
+# ---- spec -> OpenDSS --------------------------------------------------------
+def spec_to_dss(spec: dict, dss_path: str) -> str:
+    """Write the spec as a self-contained .dss (plus a coords file if coords are
+    given). Returns the .dss path."""
+    src = spec["source"]
+    cmds = [f"Clear", f"New Circuit.{spec['name']} bus1={src['bus']} "
+            f"basekv={src['kv']} pu={src['pu']} phases=3"]
+    if src["mvasc3"] > 0:
+        cmds[-1] += f" mvasc3={src['mvasc3']}"
+        cmds[-1] += (f" mvasc1={src['mvasc1']}" if src["mvasc1"] > 0
+                     else f" mvasc1={src['mvasc3']}")
+        cmds[-1] += f" x1r1={src['x1r1']} x0r0={src['x0r0']}"
+
+    for ln in spec["lines"]:
+        c = (f"New Line.{ln['name']} bus1={ln['bus1']}.{ln['nodes']} "
+             f"bus2={ln['bus2']}.{ln['nodes']} phases={ln['phases']} "
+             f"r1={ln['r1']} x1={ln['x1']} r0={ln['r0']} x0={ln['x0']} "
+             f"c1={ln['c1']} c0={ln['c0']} length={ln['length']} units={ln['units']}")
+        if ln["normamps"] > 0:
+            c += f" normamps={ln['normamps']}"
+            c += f" emergamps={ln['emergamps'] or ln['normamps'] * 1.25}"
+        cmds.append(c)
+
+    for ld in spec["loads"]:
+        kv = ld["kv"]
+        if kv <= 0:
+            base = spec["bus_kv"].get(ld["bus"].lower(), src["kv"])
+            kv = base if ld["phases"] >= 3 else base / math.sqrt(3)
+        cmds.append(f"New Load.{ld['name']} bus1={ld['bus']}.{ld['nodes']} "
+                    f"phases={ld['phases']} conn={ld['conn']} kv={kv:.5f} "
+                    f"kw={ld['kw']} kvar={ld['kvar']} model={ld['model']}")
+
+    kvs = sorted({src["kv"], *spec["bus_kv"].values()})
+    cmds.append("Set voltagebases=[" + ",".join(f"{k}" for k in kvs) + "]")
+    cmds.append("CalcVoltageBases")
+
+    if spec["coords"]:
+        coord_path = os.path.splitext(dss_path)[0] + "_coords.csv"
+        with open(coord_path, "w") as fh:
+            for bus, (x, y) in spec["coords"].items():
+                fh.write(f"{bus},{x},{y}\n")
+        cmds.append(f"BusCoords {os.path.basename(coord_path)}")
+
+    with open(dss_path, "w") as fh:
+        fh.write("\n".join(cmds) + "\n")
+    return dss_path
+
+
+def import_excel_feeder(xlsx_path: str, out_dss: str = None) -> Feeder:
+    """Read an .xlsx feeder, transpile it to OpenDSS, load and return the Feeder.
+    The generated .dss is written next to the workbook (or `out_dss`) and is a
+    reusable OpenDSS model in its own right."""
+    spec = read_excel_feeder(xlsx_path)
+    if out_dss is None:
+        out_dss = os.path.splitext(xlsx_path)[0] + ".dss"
+    spec_to_dss(spec, out_dss)
+    return Feeder().load(out_dss)
+
+
+# ---- data overlay -----------------------------------------------------------
+def apply_ratings_excel(feeder: Feeder, path: str) -> dict:
+    """Overlay conductor current ratings from a workbook's 'Ratings' sheet onto an
+    already-loaded feeder (updates each line's normamps/emergamps). Returns
+    {'updated': [...], 'missing': [...]}. Makes N-1 overload checks meaningful on
+    feeders whose .dss carried only default ratings."""
+    import openpyxl
+    wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
+    sheets = {n.lower(): wb[n] for n in wb.sheetnames}
+    if "ratings" not in sheets:
+        raise ValueError("workbook has no 'Ratings' sheet (need line, normamps)")
+    existing = {n.lower() for n in feeder.elements().get("Lines", [])}
+    updated, missing = [], []
+    for r in _sheet_rows(sheets["ratings"]):
+        ln = _str(r.get("line"))
+        if not ln:
+            continue
+        norm = _num(r.get("normamps"))
+        emerg = _num(r.get("emergamps"), norm * 1.25)
+        if ln.lower() in existing and norm > 0:
+            ok, _ = feeder.edit(f"Line.{ln} normamps={norm} emergamps={emerg}")
+            (updated if ok else missing).append(ln)
+        else:
+            missing.append(ln)
+    return {"updated": updated, "missing": missing}
+
+
+# ---- template ---------------------------------------------------------------
+def write_excel_template(path: str) -> str:
+    """Write a small, valid example workbook (a 3-bus feeder) that documents the
+    schema and doubles as a starting point. Returns the path."""
+    import openpyxl
+    wb = openpyxl.Workbook()
+    src = wb.active; src.title = "Source"
+    src.append(["bus", "kv", "pu", "mvasc3", "mvasc1", "x1r1", "x0r0"])
+    src.append(["src", 11.0, 1.0, 200, 150, 4, 3])
+
+    ln = wb.create_sheet("Lines")
+    ln.append(["name", "bus1", "bus2", "phases", "nodes", "length", "units",
+               "r1", "x1", "r0", "x0", "c1", "c0", "normamps", "emergamps"])
+    ln.append(["l1", "src", "b1", 3, "1.2.3", 1.0, "km", 0.164, 0.112, 0.46, 0.46, 0, 0, 300, 375])
+    ln.append(["l2", "b1", "b2", 3, "1.2.3", 0.8, "km", 0.164, 0.112, 0.46, 0.46, 0, 0, 300, 375])
+
+    ld = wb.create_sheet("Loads")
+    ld.append(["name", "bus", "phases", "nodes", "kv", "kw", "kvar", "conn", "model"])
+    ld.append(["load_b1", "b1", 3, "1.2.3", 11.0, 400, 150, "wye", 1])
+    ld.append(["load_b2", "b2", 3, "1.2.3", 11.0, 600, 250, "wye", 1])
+
+    bu = wb.create_sheet("Buses")
+    bu.append(["name", "x", "y", "kv"])
+    for nm, x, y in [("src", 0, 0), ("b1", 100, 0), ("b2", 200, 0)]:
+        bu.append([nm, x, y, 11.0])
+
+    rt = wb.create_sheet("Ratings")
+    rt.append(["line", "normamps", "emergamps"])
+    rt.append(["l1", 300, 375]); rt.append(["l2", 300, 375])
+
+    wb.save(path)
+    return path

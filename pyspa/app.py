@@ -56,6 +56,16 @@ QTabBar::tab:selected {{ background:{PANEL}; color:#8fd4ff; }}
 """
 
 
+def _io():
+    """Lazy import of the structured-file importer (keeps GUI start independent
+    of openpyxl; errors surface only when an import action is used)."""
+    try:
+        from pyspa import io_import
+    except ImportError:
+        import io_import
+    return io_import
+
+
 def _f(txt, default=0.0):
     try:
         return float(str(txt).strip())
@@ -165,6 +175,11 @@ class MainWindow(QtWidgets.QMainWindow):
         act("Open feeder…", self.open_dialog, fm, True)
         act("Open IEEE-13 sample", lambda: self.open_file(SAMPLE), fm, True)
         fm.addSeparator()
+        im = fm.addMenu("Import")
+        act("Feeder from Excel…", self.import_excel_dialog, im)
+        act("Conductor ratings from Excel…", self.import_ratings_dialog, im)
+        act("Write Excel template…", self.write_template_dialog, im)
+        fm.addSeparator()
         ex = fm.addMenu("Export")
         act("Bus voltages (CSV)…", lambda: self._export("voltages"), ex)
         act("Line flows (CSV)…", lambda: self._export("flows"), ex)
@@ -186,6 +201,47 @@ class MainWindow(QtWidgets.QMainWindow):
             self, "Open OpenDSS feeder", HERE, "DSS files (*.dss)")
         if p:
             self.open_file(p)
+
+    def import_excel_dialog(self):
+        p, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "Import feeder from Excel", HERE, "Excel (*.xlsx)")
+        if not p:
+            return
+        try:
+            feeder = _io().import_excel_feeder(p)   # transpiles to .dss next to it
+        except Exception as e:  # noqa
+            self._log(f"! Excel import failed: {e}"); return
+        self._log(f"imported {os.path.basename(p)} → {os.path.basename(feeder.path)}")
+        self.open_file(feeder.path)                 # load the generated .dss normally
+        self.solve()
+
+    def import_ratings_dialog(self):
+        if not self.path:
+            self._log("! open or import a feeder first"); return
+        p, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "Import conductor ratings", HERE, "Excel (*.xlsx)")
+        if not p:
+            return
+        try:
+            res = _io().apply_ratings_excel(self.feeder, p)
+        except Exception as e:  # noqa
+            self._log(f"! ratings import failed: {e}"); return
+        self.solved = self.feeder.converged
+        self._refresh_edit_log(); self._refresh_results()
+        self._log(f"ratings: updated {len(res['updated'])} line(s)"
+                  + (f", {len(res['missing'])} not found" if res["missing"] else ""))
+
+    def write_template_dialog(self):
+        p, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Write Excel feeder template", os.path.join(HERE, "feeder_template.xlsx"),
+            "Excel (*.xlsx)")
+        if not p:
+            return
+        try:
+            _io().write_excel_template(p)
+            self._log(f"wrote template {os.path.basename(p)}")
+        except Exception as e:  # noqa
+            self._log(f"! template write failed: {e}")
 
     def open_file(self, path):
         if not os.path.exists(path):
