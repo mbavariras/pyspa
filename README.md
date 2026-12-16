@@ -77,14 +77,26 @@ python -m pytest        # 51 passing
 
 ## Install & run
 
+**As a package** (recommended) — installs the `pyspa` command and bundled sample
+feeders:
+
+```bash
+pip install git+https://github.com/mbavariras/pyspa.git
+pyspa                          # launch the GUI (opens the bundled IEEE-13 sample)
+pyspa path/to/feeder.dss       # open your own OpenDSS feeder
+python -m pyspa                # equivalent launch
+```
+
+**From a clone** (for development):
+
 ```bash
 git clone https://github.com/mbavariras/pyspa.git
 cd pyspa
-pip install -r requirements.txt
+pip install -e .               # editable install, or: pip install -r requirements.txt
 
 cd pyspa
-python app.py                       # opens the bundled IEEE-13 sample
-python app.py path/to/feeder.dss    # open your own OpenDSS feeder
+python app.py                  # run in place
+python app.py path/to/feeder.dss
 ```
 
 Requires Python 3.11+. Dependencies: OpenDSSDirect.py, pandapower, PySide6,
@@ -120,10 +132,9 @@ The MVP (Phases 0–2 of the PRD) plus several planning features are complete:
 power flow, schematic, all fault types, editing, proposals, scenarios, voltage
 angle, %VUF, plotting, export, and IEEE-13/34/123 validation.
 
-Planned next: phasor/heat-map plots, structured-file import beyond `.dss`,
-a pip-installable package, and the later-phase
-modelling work (DER/inverters, load allocation, line-geometry parameter
-calculation).
+Planned next: phasor/heat-map plots, structured-file import beyond `.dss`, and
+the later-phase modelling work (DER/inverters, load allocation, line-geometry
+parameter calculation).
 
 ## Contributing
 

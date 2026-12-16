@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pyspa"
+version = "0.1.0"
+description = "Phase-frame distribution-network analysis workbench for planning (OpenDSS + pandapower + PySide6)."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "S. Mbavarira" }]
+keywords = ["power-systems", "distribution", "opendss", "load-flow", "iec-60909", "planning"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering",
+]
+dependencies = [
+    "OpenDSSDirect.py>=0.9",
+    "pandapower>=2.14",
+    "PySide6>=6.5",
+    "matplotlib>=3.7",
+    "numpy>=1.24",
+]
+
+[project.urls]
+Homepage = "https://github.com/mbavariras/pyspa"
+Issues = "https://github.com/mbavariras/pyspa/issues"
+
+[project.scripts]
+pyspa = "pyspa.app:main"
+
+[tool.setuptools]
+packages = ["pyspa"]
+
+[tool.setuptools.package-data]
+# Bundled IEEE sample feeders (case-sensitive names matter on Linux).
+pyspa = ["13Bus/*", "34Bus/*", "123Bus/*"]
