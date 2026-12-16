@@ -282,6 +282,104 @@ class Feeder:
         results.sort(key=lambda r: (-r["n_islanded"], -r["n_undervolt"], -r["max_loading"]))
         return results
 
+    # ---- topology checks (FR-1.5) ---------------------------------------
+    def _connectivity_graph(self, respect_enabled: bool):
+        """Adjacency over power-delivery branches (lines incl. switches, and
+        transformers). If respect_enabled, disabled branches are omitted — so the
+        difference between the two graphs is what switching has islanded.
+
+        Iterates AllElementNames, not the Lines/Transformers iterators, because
+        those skip *disabled* elements — which the full (respect_enabled=False)
+        graph must still include."""
+        import collections
+        adj = collections.defaultdict(set)
+        edges = 0
+        for el in dss.Circuit.AllElementNames():
+            low = el.lower()
+            if not (low.startswith("line.") or low.startswith("transformer.")):
+                continue
+            dss.Circuit.SetActiveElement(el)
+            if respect_enabled and not dss.CktElement.Enabled():
+                continue
+            bs = [b.split(".")[0].lower() for b in dss.CktElement.BusNames()]
+            for k in range(len(bs) - 1):
+                if bs[k] and bs[k + 1]:
+                    adj[bs[k]].add(bs[k + 1]); adj[bs[k + 1]].add(bs[k]); edges += 1
+        return adj, edges
+
+    def _source_bus(self) -> str:
+        dss.Vsources.First()
+        dss.Circuit.SetActiveElement("Vsource." + dss.Vsources.Name())
+        return dss.CktElement.BusNames()[0].split(".")[0].lower()
+
+    def _reachable(self, adj, src) -> set:
+        import collections
+        seen = {src}; q = collections.deque([src])
+        while q:
+            u = q.popleft()
+            for v in adj[u]:
+                if v not in seen:
+                    seen.add(v); q.append(v)
+        return seen
+
+    def topology_check(self) -> dict:
+        """Diagnose model topology issues (FR-1.5). Returns a dict of findings,
+        each a list, plus a 'clean' flag. Designed not to flag healthy radial
+        feeders: ordinary lateral dead-ends and single-/two-phase laterals are
+        normal, so they are never reported."""
+        buses = [b.lower() for b in dss.Circuit.AllBusNames()]
+        src = self._source_bus()
+
+        full_adj, full_edges = self._connectivity_graph(respect_enabled=False)
+        live_adj, _ = self._connectivity_graph(respect_enabled=True)
+        reached_full = self._reachable(full_adj, src)
+        reached_live = self._reachable(live_adj, src)
+
+        # 1. disconnected: never reachable, even with every branch in service -> model error
+        disconnected = sorted(b for b in buses if b not in reached_full)
+        # 2. switch-islanded: reachable in principle, but not in the present switching state
+        switch_islanded = sorted(b for b in buses
+                                 if b in reached_full and b not in reached_live)
+        # 3. loops in the energised network (cyclomatic no. of the reached component)
+        reached_edges = sum(1 for u in reached_full for v in full_adj[u] if v > u
+                            and v in reached_full)
+        n_loops = reached_edges - len(reached_full) + 1 if reached_full else 0
+        # 4. coordinate issues (affect the schematic, not the solution)
+        import collections
+        coord_groups = collections.defaultdict(list)
+        no_coord = []
+        for b in buses:
+            dss.Circuit.SetActiveBus(b)
+            x, y = dss.Bus.X(), dss.Bus.Y()
+            if x or y:
+                coord_groups[(round(x, 3), round(y, 3))].append(b)
+            else:
+                no_coord.append(b)
+        dup_coords = sorted([sorted(v) for v in coord_groups.values() if len(v) > 1])
+        # 5. duplicate element names within a class (FR-1.5 duplicate IDs)
+        dups = {}
+        for cls, names in self.elements().items():
+            if cls == "Buses":
+                continue
+            seen, d = set(), set()
+            for n in names:
+                (d if n.lower() in seen else seen).add(n.lower())
+            if d:
+                dups[cls] = sorted(d)
+
+        findings = {
+            "disconnected_buses": disconnected,
+            "switch_islanded_buses": switch_islanded,
+            "n_loops": max(0, n_loops),
+            "duplicate_coordinates": dup_coords,
+            "buses_without_coordinates": sorted(no_coord),
+            "duplicate_element_names": dups,
+            "n_buses": len(buses),
+            "source": src,
+        }
+        findings["clean"] = (not disconnected and not dups)
+        return findings
+
     # ---- queries ---------------------------------------------------------
     def snapshot(self) -> dict:
         """Capture the current solved state for before/after comparison."""

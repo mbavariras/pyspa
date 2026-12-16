@@ -48,13 +48,17 @@ a purpose-built **PySide6** interface. See [Architecture](#architecture).
 - **Scenario analysis** — **load-growth sweep** (finds the load level that first
   breaches voltage limits) and **N-1 contingency** screening (ranks outages by
   load lost / undervoltage / line loading).
+- **Topology check** — flags model defects (buses disconnected from the source,
+  duplicate element IDs) and distinguishes them from operational switch-islanding;
+  also reports loops, shared/missing bus coordinates. Healthy IEEE feeders report
+  clean.
 - **Plots** — voltage-vs-distance and VUF-vs-distance profiles with limit bands.
 - **Export** — CSV (voltages, flows, faults), a Markdown analysis report, and PNG
   plots.
 
 ## Validated
 
-PySPA ships with a **pytest validation harness** (48 tests) that checks the
+PySPA ships with a **pytest validation harness** (51 tests) that checks the
 physics, not just that the code runs:
 
 - Phase-domain fault formulas (3φ/SLG/LL/DLG) agree with OpenDSS explicit faults to
@@ -68,7 +72,7 @@ physics, not just that the code runs:
 
 ```bash
 cd pyspa_validation
-python -m pytest        # 48 passing
+python -m pytest        # 51 passing
 ```
 
 ## Install & run
@@ -117,7 +121,7 @@ power flow, schematic, all fault types, editing, proposals, scenarios, voltage
 angle, %VUF, plotting, export, and IEEE-13/34/123 validation.
 
 Planned next: phasor/heat-map plots, structured-file import beyond `.dss`,
-dedicated topology-issue detection, a pip-installable package, and the later-phase
+a pip-installable package, and the later-phase
 modelling work (DER/inverters, load allocation, line-geometry parameter
 calculation).
 

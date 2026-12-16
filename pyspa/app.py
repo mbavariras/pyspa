@@ -168,6 +168,7 @@ class MainWindow(QtWidgets.QMainWindow):
         am.addSeparator()
         act("Load-growth sweep", self.run_load_growth, am)
         act("N-1 contingency", self.run_n1, am)
+        act("Topology check", self.run_topology_check, am)
         act("About", self._about, hm)
 
     # ---- workflow -------------------------------------------------------
@@ -346,6 +347,51 @@ class MainWindow(QtWidgets.QMainWindow):
                      "default 400 A,\nso loadings there are indicative; real feeders with "
                      "proper ratings give true overloads.")
         self._show_scenario("\n".join(lines))
+        self._refresh_results()
+
+    def run_topology_check(self):
+        if not self.solved:
+            self._log("! solve the power flow first"); return
+        self._log("running topology check …")
+        t = self.feeder.topology_check()
+        L = ["TOPOLOGY CHECK  (FR-1.5)", "=" * 46,
+             f"source bus: {t['source']}   buses: {t['n_buses']}", ""]
+        if t["clean"]:
+            L.append("No model topology defects found "
+                     "(fully connected, no duplicate element IDs).")
+        else:
+            L.append("** Model topology issues found: **")
+        if t["disconnected_buses"]:
+            L.append(f"\nDisconnected buses ({len(t['disconnected_buses'])}) — "
+                     "unreachable from source even with every branch in service:")
+            L.append("  " + ", ".join(t["disconnected_buses"]))
+        if t["duplicate_element_names"]:
+            L.append("\nDuplicate element IDs:")
+            for cls, names in t["duplicate_element_names"].items():
+                L.append(f"  {cls}: {', '.join(names)}")
+        # informational / schematic items
+        info = []
+        if t["switch_islanded_buses"]:
+            info.append(f"Islanded by open switches ({len(t['switch_islanded_buses'])}): "
+                        + ", ".join(t["switch_islanded_buses"][:12])
+                        + ("…" if len(t["switch_islanded_buses"]) > 12 else ""))
+        if t["n_loops"]:
+            info.append(f"Network is not strictly radial: {t['n_loops']} loop(s) in the "
+                        "energised graph (meshed / closed tie — intentional or not).")
+        if t["duplicate_coordinates"]:
+            info.append(f"Buses sharing coordinates ({len(t['duplicate_coordinates'])} "
+                        "group(s)) — will overlap on the schematic: "
+                        + "; ".join("=".join(g) for g in t["duplicate_coordinates"][:5]))
+        if t["buses_without_coordinates"]:
+            info.append(f"Buses without coordinates ({len(t['buses_without_coordinates'])}) "
+                        "— not drawn on the schematic: "
+                        + ", ".join(t["buses_without_coordinates"][:12])
+                        + ("…" if len(t["buses_without_coordinates"]) > 12 else ""))
+        if info:
+            L.append("\nInformational (not model defects):")
+            for s in info:
+                L.append("  - " + s)
+        self._show_scenario("\n".join(L))
         self._refresh_results()
 
     def _show_scenario(self, text):
