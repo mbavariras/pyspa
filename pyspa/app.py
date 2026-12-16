@@ -1,0 +1,666 @@
+"""PySPA — Path-1 desktop application (OpenDSS-native model + PySide6 GUI).
+
+A distribution-analysis workbench built directly on the OpenDSS canonical model.
+Load a .dss feeder, solve the phase-frame power flow, browse the model, inspect
+per-phase voltages and line flows, and run an IEC 60909 fault study (via the
+validated pandapower adapter) at any three-phase bus.
+
+    python app.py [feeder.dss]                       # interactive
+    QT_QPA_PLATFORM=offscreen python app.py \
+        --render out.png [feeder.dss]                # headless screenshot
+"""
+from __future__ import annotations
+import os
+import sys
+
+from PySide6 import QtWidgets, QtGui, QtCore
+
+from model import Feeder
+import faults
+import export
+from plots import PlotCanvas
+from widgets import SchematicView, volt_color, PHASE_LABEL, BG, PANEL, GRID, TEXT
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SAMPLE = os.path.join(HERE, "13Bus", "IEEE13Nodeckt.dss")
+
+STYLE = f"""
+QMainWindow, QWidget {{ background:{BG}; color:{TEXT};
+    font-family:'DejaVu Sans','Segoe UI',sans-serif; font-size:11px; }}
+QDockWidget {{ titlebar-close-icon:none; }}
+QDockWidget::title {{ background:{PANEL}; padding:5px 8px; color:#aeb6cc;
+    text-transform:uppercase; font-size:9.5px; letter-spacing:1px; }}
+QTreeWidget, QTableWidget, QPlainTextEdit, QComboBox {{ background:{PANEL};
+    border:1px solid {GRID}; gridline-color:{GRID}; selection-background-color:#2b3a63; }}
+QHeaderView::section {{ background:#1b2136; color:#aeb6cc; border:none;
+    border-right:1px solid {GRID}; border-bottom:1px solid {GRID}; padding:4px; }}
+QToolBar {{ background:{PANEL}; border-bottom:1px solid {GRID}; spacing:4px; padding:3px; }}
+QToolButton, QPushButton {{ background:#232a42; border:1px solid {GRID};
+    border-radius:4px; padding:5px 11px; color:{TEXT}; }}
+QToolButton:hover, QPushButton:hover {{ background:#2c344f; }}
+QStatusBar {{ background:{PANEL}; color:#aeb6cc; border-top:1px solid {GRID}; }}
+QMenuBar {{ background:{PANEL}; }} QMenuBar::item:selected {{ background:#2c344f; }}
+QMenu {{ background:{PANEL}; border:1px solid {GRID}; }}
+QMenu::item:selected {{ background:#2c344f; }}
+QTabBar::tab {{ background:#1b2136; padding:5px 12px; border:1px solid {GRID}; }}
+QTabBar::tab:selected {{ background:{PANEL}; color:#8fd4ff; }}
+"""
+
+
+def _f(txt, default=0.0):
+    try:
+        return float(str(txt).strip())
+    except (ValueError, TypeError):
+        return default
+
+
+class MainWindow(QtWidgets.QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.feeder = Feeder()
+        self.path = None
+        self.solved = False
+        self._last_fault = None          # (bus, rows, iec) for export
+        self._last_scenario = None        # last scenario text for export
+        self.setWindowTitle("PySPA — Distribution Analysis")
+        self.resize(1180, 760)
+
+        self.schematic = SchematicView()
+        self.schematic.busSelected.connect(self._on_bus_selected)
+        self.setCentralWidget(self.schematic)
+
+        self._build_docks()
+        self._build_actions()
+        self._status = self.statusBar()
+        self._set_status("Open a feeder to begin.")
+
+    # ---- layout ---------------------------------------------------------
+    def _build_docks(self):
+        # model browser (left)
+        self.tree = QtWidgets.QTreeWidget()
+        self.tree.setHeaderLabels(["Model"])
+        self.tree.itemClicked.connect(self._on_tree_click)
+        d1 = self._dock("Model Browser", self.tree, QtCore.Qt.LeftDockWidgetArea)
+
+        # edit panel (left, tabified with browser)
+        d2 = self._dock("Edit Model", self._edit_panel(), QtCore.Qt.LeftDockWidgetArea)
+        self.tabifyDockWidget(d1, d2)
+        # proposals panel (left, tabified)
+        d3 = self._dock("Proposals", self._proposals_panel(), QtCore.Qt.LeftDockWidgetArea)
+        self.tabifyDockWidget(d1, d3); d1.raise_()
+
+        # results tabs (right)
+        tabs = QtWidgets.QTabWidget()
+        self.v_table = QtWidgets.QTableWidget(); self.v_table.setColumnCount(5)
+        self.v_table.setHorizontalHeaderLabels(["Bus", "Va ∠°", "Vb ∠°", "Vc ∠°", "VUF %"])
+        self.v_table.verticalHeader().setVisible(False)
+        self.f_table = QtWidgets.QTableWidget(); self.f_table.setColumnCount(5)
+        self.f_table.setHorizontalHeaderLabels(["Line", "From", "To", "kW", "A"])
+        self.f_table.verticalHeader().setVisible(False)
+        tabs.addTab(self.v_table, "Bus Voltages")
+        tabs.addTab(self.f_table, "Line Flows")
+        tabs.addTab(self._fault_panel(), "Fault Study")
+        self.scenario_out = QtWidgets.QPlainTextEdit(); self.scenario_out.setReadOnly(True)
+        self.scenario_out.setStyleSheet("font-family:'DejaVu Sans Mono',monospace;")
+        tabs.addTab(self.scenario_out, "Scenarios")
+        tabs.addTab(self._plots_panel(), "Plots")
+        self._results_tabs = tabs
+        self._dock("Results", tabs, QtCore.Qt.RightDockWidgetArea, 420)
+
+        # log (bottom)
+        self.log = QtWidgets.QPlainTextEdit(); self.log.setReadOnly(True)
+        self.log.setMaximumBlockCount(500)
+        self._dock("Log", self.log, QtCore.Qt.BottomDockWidgetArea, height=150)
+
+    def _fault_panel(self):
+        w = QtWidgets.QWidget(); lay = QtWidgets.QVBoxLayout(w)
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(QtWidgets.QLabel("Bus:"))
+        self.fault_bus = QtWidgets.QComboBox(); self.fault_bus.setMinimumWidth(110)
+        row.addWidget(self.fault_bus)
+        self.fault_btn = QtWidgets.QPushButton("Run faults")
+        self.fault_btn.clicked.connect(self.run_fault)
+        row.addWidget(self.fault_btn); row.addStretch(1)
+        lay.addLayout(row)
+        self.fault_table = QtWidgets.QTableWidget(); self.fault_table.setColumnCount(3)
+        self.fault_table.setHorizontalHeaderLabels(["Fault type", "Phases", "I (kA)"])
+        self.fault_table.verticalHeader().setVisible(False)
+        lay.addWidget(self.fault_table)
+        self.fault_note = QtWidgets.QLabel(""); self.fault_note.setWordWrap(True)
+        self.fault_note.setStyleSheet("color:#8fa0c0; font-size:10px;")
+        lay.addWidget(self.fault_note)
+        return w
+
+    def _dock(self, title, widget, area, width=None, height=None):
+        d = QtWidgets.QDockWidget(title, self)
+        d.setWidget(widget); d.setObjectName(title)
+        if width:
+            widget.setMinimumWidth(width)
+        if height:
+            widget.setMaximumHeight(height)
+        self.addDockWidget(area, d)
+        return d
+
+    def _build_actions(self):
+        tb = self.addToolBar("Main"); tb.setMovable(False)
+        mb = self.menuBar()
+        fm = mb.addMenu("&File"); am = mb.addMenu("&Analysis"); hm = mb.addMenu("&Help")
+
+        def act(text, slot, menu, tool=False):
+            a = QtGui.QAction(text, self); a.triggered.connect(slot)
+            menu.addAction(a)
+            if tool:
+                tb.addAction(a)
+            return a
+
+        act("Open feeder…", self.open_dialog, fm, True)
+        act("Open IEEE-13 sample", lambda: self.open_file(SAMPLE), fm, True)
+        fm.addSeparator()
+        ex = fm.addMenu("Export")
+        act("Bus voltages (CSV)…", lambda: self._export("voltages"), ex)
+        act("Line flows (CSV)…", lambda: self._export("flows"), ex)
+        act("Fault results (CSV)…", lambda: self._export("faults"), ex)
+        act("Scenario results (text)…", lambda: self._export("scenario"), ex)
+        act("Analysis report (Markdown)…", lambda: self._export("report"), ex)
+        fm.addSeparator(); act("Exit", self.close, fm)
+        self.solve_act = act("Solve power flow", self.solve, am, True)
+        self.fault_act = act("Fault study (selected bus)", self.run_fault, am, True)
+        am.addSeparator()
+        act("Load-growth sweep", self.run_load_growth, am)
+        act("N-1 contingency", self.run_n1, am)
+        act("About", self._about, hm)
+
+    # ---- workflow -------------------------------------------------------
+    def open_dialog(self):
+        p, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "Open OpenDSS feeder", HERE, "DSS files (*.dss)")
+        if p:
+            self.open_file(p)
+
+    def open_file(self, path):
+        if not os.path.exists(path):
+            self._log(f"! not found: {path}"); return
+        self.feeder = Feeder().load(path)
+        self.path = path; self.solved = False
+        self._sel_ref = None
+        self._populate_tree()
+        self._refresh_edit_log()
+        self._populate_proposal_inputs()
+        self.schematic.draw(self.feeder, solved=False)
+        self._populate_fault_buses()
+        self.setWindowTitle(f"PySPA — {os.path.basename(path)}")
+        self._log(f"loaded {os.path.basename(path)} "
+                  f"({len(self.feeder.buses())} buses, {len(self.feeder.lines())} lines)")
+        self._set_status("Loaded. Solve power flow to see results.")
+
+    def solve(self):
+        if not self.path:
+            self._log("! open a feeder first"); return
+        ok = self.feeder.solve(); self.solved = ok
+        self._refresh_results()
+        s = self.feeder.summary()
+        self._log(f"solved: converged={ok}, losses={s['losses_kw']:.1f} kW")
+
+    def _refresh_results(self):
+        ok = self.feeder.converged
+        self.schematic.draw(self.feeder, solved=ok)
+        self._populate_voltages(); self._populate_flows()
+        if ok:
+            self._refresh_plot()
+        s = self.feeder.summary()
+        nedit = len(self.feeder.edits)
+        vr = (f"V {s['vmin']:.3f}–{s['vmax']:.3f} pu"
+              if s['vmin'] is not None else "V n/a (islanded?)")
+        self._set_status(
+            f"{'converged' if ok else 'DID NOT CONVERGE'}  ·  "
+            f"losses {s['losses_kw']:.0f} kW / {s['losses_kvar']:.0f} kvar  ·  "
+            f"{vr}  ·  taps {s['regulator_taps']}"
+            + (f"  ·  {nedit} edit(s) applied" if nedit else ""))
+
+    def run_fault(self):
+        if not self.solved:
+            self._log("! solve the power flow first"); return
+        bus = self.fault_bus.currentText()
+        if not bus:
+            return
+        self._log(f"running phase-domain fault study at {bus} …")
+        saved_edits = list(self.feeder.edits)
+        rows = faults.phase_domain_faults(self.path, bus, edits=saved_edits)
+        # IEC 60909 standardised value for three-phase backbone buses (reference)
+        iec = faults.fault_study(bus, master_path=self.path, edits=saved_edits)
+        # fault routines leave OpenDSS in fault-study state; restore power flow + edits
+        self.feeder.load(self.path)
+        self.feeder.edits = saved_edits
+        self.feeder.reapply_edits()
+        self.feeder.solve()
+
+        self.fault_table.setRowCount(len(rows))
+        for r, d in enumerate(rows):
+            self.fault_table.setItem(r, 0, QtWidgets.QTableWidgetItem(d["type"]))
+            self.fault_table.setItem(r, 1, QtWidgets.QTableWidgetItem(d["phases"]))
+            it = QtWidgets.QTableWidgetItem(f"{d['ka']:.2f}")
+            it.setTextAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+            self.fault_table.setItem(r, 2, it)
+        self.fault_table.resizeColumnsToContents()
+
+        note = ("Phase-domain (OpenDSS), worst-phase current; loads/caps neglected "
+                "per IEC 60909. ")
+        if iec.get("ok"):
+            note += (f"IEC 60909 reference @ {bus}: 3-ph {iec['i3ph_ka']:.2f} kA, "
+                     f"SLG {iec['islg_ka']:.2f} kA (positive-sequence, c=1.1). "
+                     "Differs from phase-domain by the c-factor and, on untransposed "
+                     "lines, the per-phase spread.")
+        else:
+            note += f"(No IEC 60909 backbone value: {iec['note']}.)"
+        self.fault_note.setText(note)
+        self._last_fault = (bus, rows, iec)
+        self._log(f"fault @ {bus}: {len(rows)} type(s) computed")
+
+    # ---- panels ---------------------------------------------------------
+    def _populate_tree(self):
+        self.tree.clear()
+        for cat, items in self.feeder.elements().items():
+            top = QtWidgets.QTreeWidgetItem([f"{cat} ({len(items)})"])
+            for nm in items:
+                top.addChild(QtWidgets.QTreeWidgetItem([nm]))
+            self.tree.addTopLevelItem(top)
+        self.tree.expandItem(self.tree.topLevelItem(0))
+
+    def _populate_voltages(self):
+        vpu = self.feeder.bus_voltages_pu()
+        ang = self.feeder.bus_angles()
+        vuf = self.feeder.voltage_unbalance()
+        self.v_table.setRowCount(len(vpu))
+        for r, (bus, phs) in enumerate(sorted(vpu.items())):
+            self.v_table.setItem(r, 0, QtWidgets.QTableWidgetItem(bus))
+            for c, ph in ((1, 1), (2, 2), (3, 3)):
+                v = phs.get(ph)
+                if v is None:
+                    it = QtWidgets.QTableWidgetItem("—")
+                else:
+                    a = ang.get(bus, {}).get(ph)
+                    txt = f"{v:.4f}" + (f" ∠{a:+.1f}" if a is not None else "")
+                    it = QtWidgets.QTableWidgetItem(txt)
+                    it.setBackground(volt_color(v)); it.setForeground(QtGui.QColor("#0b0e17"))
+                self.v_table.setItem(r, c, it)
+            u = vuf.get(bus)
+            uit = QtWidgets.QTableWidgetItem("—" if u is None else f"{u:.2f}")
+            if u is not None:
+                # IEC guidance: <=2% good, 2-3% marginal, >3% high
+                col = "#2e9e5b" if u <= 2 else ("#e0a82e" if u <= 3 else "#d6453d")
+                uit.setBackground(QtGui.QColor(col)); uit.setForeground(QtGui.QColor("#0b0e17"))
+            uit.setTextAlignment(QtCore.Qt.AlignCenter)
+            self.v_table.setItem(r, 4, uit)
+        self.v_table.resizeColumnsToContents()
+
+    def _populate_flows(self):
+        flows = self.feeder.line_flows()
+        self.f_table.setRowCount(len(flows))
+        for r, fl in enumerate(flows):
+            for c, val in enumerate((fl["name"], fl["bus1"], fl["bus2"],
+                                     f"{fl['kw']:.1f}", f"{fl['amps']:.0f}")):
+                self.f_table.setItem(r, c, QtWidgets.QTableWidgetItem(val))
+        self.f_table.resizeColumnsToContents()
+
+    def _populate_fault_buses(self):
+        self.fault_bus.clear()
+        # every bus is faultable via the phase-domain route (incl. laterals)
+        self.fault_bus.addItems(sorted(self.feeder.buses().keys()))
+
+    # ---- helpers --------------------------------------------------------
+    def run_load_growth(self):
+        if not self.solved:
+            self._log("! solve the power flow first"); return
+        self._log("running load-growth sweep …")
+        r = self.feeder.load_growth_sweep(1.0, 1.5, 0.05, 0.95)
+        lines = ["LOAD-GROWTH SWEEP   (limit Vmin >= 0.95)", "=" * 44,
+                 f"{'load %':>7}{'losses kW':>12}{'Vmin pu':>10}  status"]
+        for row in r["rows"]:
+            flag = "" if (row["vmin"] and row["vmin"] >= 0.95) else "  <-- undervoltage"
+            conv = "" if row["converged"] else "  NO-CONVERGE"
+            vm = f"{row['vmin']:.4f}" if row["vmin"] is not None else "  n/a"
+            lines.append(f"{row['mult']*100:6.0f}%{row['losses_kw']:12.1f}{vm:>10}{flag}{conv}")
+        fv = r["first_violation"]
+        lines.append("")
+        lines.append(f"First undervoltage (Vmin < 0.95) at: "
+                     + (f"{fv*100:.0f}% load" if fv else "not reached within 150%"))
+        if self.feeder.edits:
+            lines.append(f"(with {len(self.feeder.edits)} edit/proposal(s) applied)")
+        self._show_scenario("\n".join(lines))
+        self._refresh_results()
+
+    def run_n1(self):
+        if not self.solved:
+            self._log("! solve the power flow first"); return
+        self._log("running N-1 contingency (disable each line) …")
+        res = self.feeder.n_minus_1(0.95)
+        lines = ["N-1 CONTINGENCY   (disable each line in turn)", "=" * 46,
+                 f"{'line':11}{'islanded':>9}{'undervolt':>10}{'maxload%':>9}  buses lost",
+                 "(radial feeder: every outage islands its downstream; ranked by load lost)"]
+        for r in res:
+            buses = ",".join(r["islanded"][:5]) + ("…" if r["n_islanded"] > 5 else "")
+            ml = f"{r['max_loading']:.0f}" if r["max_loading"] else "-"
+            lines.append(f"{r['line']:11}{r['n_islanded']:>9}{r['n_undervolt']:>10}{ml:>9}  {buses}")
+        lines.append("")
+        lines.append("Note: line current ratings drive 'maxload%'. IEEE-13 uses OpenDSS's "
+                     "default 400 A,\nso loadings there are indicative; real feeders with "
+                     "proper ratings give true overloads.")
+        self._show_scenario("\n".join(lines))
+        self._refresh_results()
+
+    def _show_scenario(self, text):
+        self.scenario_out.setPlainText(text)
+        self._last_scenario = text
+        idx = self._results_tabs.indexOf(self.scenario_out)
+        self._results_tabs.setCurrentIndex(idx)
+
+    def _export(self, kind):
+        if not self.solved:
+            self._log("! solve the power flow first"); return
+        filt = {"report": "Markdown (*.md)", "scenario": "Text (*.txt)"}.get(kind, "CSV (*.csv)")
+        default = {"voltages": "bus_voltages.csv", "flows": "line_flows.csv",
+                   "faults": "fault_results.csv", "scenario": "scenario_results.txt",
+                   "report": "analysis_report.md"}[kind]
+        base = os.path.dirname(self.path) if self.path else HERE
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Export", os.path.join(base, default), filt)
+        if not path:
+            return
+        try:
+            if kind == "voltages":
+                export.export_voltages(self.feeder, path)
+            elif kind == "flows":
+                export.export_flows(self.feeder, path)
+            elif kind == "faults":
+                if not self._last_fault:
+                    self._log("! run a fault study first"); return
+                bus, rows, _ = self._last_fault
+                export.export_faults(bus, rows, path)
+            elif kind == "scenario":
+                if not self._last_scenario:
+                    self._log("! run a scenario first"); return
+                with open(path, "w") as fh:
+                    fh.write(self._last_scenario)
+            elif kind == "report":
+                fb, rows, iec = self._last_fault or (None, None, None)
+                export.export_report(self.feeder, path, fb, rows, iec,
+                                     scenario=self._last_scenario)
+            self._log(f"exported {os.path.basename(path)}")
+            self._set_status(f"exported {os.path.basename(path)}")
+        except Exception as e:  # noqa
+            self._log(f"! export failed: {e}")
+
+    def _edit_panel(self):
+        w = QtWidgets.QWidget(); lay = QtWidgets.QVBoxLayout(w)
+        lay.addWidget(QtWidgets.QLabel("OpenDSS edit  (Type.name property=value):"))
+        self.edit_cmd = QtWidgets.QLineEdit()
+        self.edit_cmd.setPlaceholderText("e.g.  Load.671 kW=1500")
+        self.edit_cmd.returnPressed.connect(self.apply_edit)
+        lay.addWidget(self.edit_cmd)
+        row = QtWidgets.QHBoxLayout()
+        b_apply = QtWidgets.QPushButton("Apply + Solve"); b_apply.clicked.connect(self.apply_edit)
+        b_dis = QtWidgets.QPushButton("Disable"); b_dis.clicked.connect(lambda: self._toggle_selected("no"))
+        b_en = QtWidgets.QPushButton("Enable"); b_en.clicked.connect(lambda: self._toggle_selected("yes"))
+        for b in (b_apply, b_dis, b_en):
+            row.addWidget(b)
+        lay.addLayout(row)
+        lay.addWidget(QtWidgets.QLabel("Applied edits:"))
+        self.edit_log_list = QtWidgets.QListWidget()
+        lay.addWidget(self.edit_log_list)
+        b_rev = QtWidgets.QPushButton("Revert all edits"); b_rev.clicked.connect(self.revert_edits)
+        lay.addWidget(b_rev)
+        self._sel_ref = None          # currently-selected editable element (Type.name)
+        return w
+
+    def apply_edit(self):
+        if not self.path:
+            self._log("! open a feeder first"); return
+        cmd = self.edit_cmd.text().strip()
+        ok, msg = self.feeder.edit(cmd)
+        if not ok:
+            self._log(f"! edit rejected: {msg}"); return
+        self.edit_cmd.clear()
+        self.feeder.solve(); self.solved = self.feeder.converged
+        self._refresh_edit_log(); self._refresh_results()
+        self._log(f"applied: {self.feeder.edits[-1]}")
+
+    def _toggle_selected(self, yesno):
+        if not self._sel_ref:
+            self._log("! select an element in the Model Browser first"); return
+        ok, msg = self.feeder.edit(f"{self._sel_ref} enabled={yesno}")
+        if not ok:
+            self._log(f"! {msg}"); return
+        self.feeder.solve(); self.solved = self.feeder.converged
+        self._refresh_edit_log(); self._refresh_results()
+        self._log(f"{'enabled' if yesno=='yes' else 'disabled'} {self._sel_ref}")
+
+    def revert_edits(self):
+        if not self.feeder.edits:
+            return
+        self.feeder.revert(); self.feeder.solve(); self.solved = self.feeder.converged
+        self._refresh_edit_log(); self._refresh_results()
+        self._log("reverted all edits")
+
+    def _refresh_edit_log(self):
+        self.edit_log_list.clear()
+        self.edit_log_list.addItems(self.feeder.edits)
+
+    def _proposals_panel(self):
+        w = QtWidgets.QWidget(); lay = QtWidgets.QVBoxLayout(w)
+        tabs = QtWidgets.QTabWidget()
+
+        def le(ph=""):
+            e = QtWidgets.QLineEdit(); e.setPlaceholderText(ph); return e
+
+        # --- Load ---
+        lw = QtWidgets.QWidget(); lf = QtWidgets.QFormLayout(lw)
+        self.pl_bus = QtWidgets.QComboBox()
+        self.pl_kw = le("kW"); self.pl_kvar = le("kvar")
+        self.pl_phase = QtWidgets.QComboBox(); self.pl_phase.addItems(["3-phase", "a", "b", "c"])
+        b1 = QtWidgets.QPushButton("Add proposed load"); b1.clicked.connect(self.apply_load_proposal)
+        for lbl, wid in [("Bus", self.pl_bus), ("kW", self.pl_kw), ("kvar", self.pl_kvar), ("Phase", self.pl_phase)]:
+            lf.addRow(lbl, wid)
+        lf.addRow(b1); tabs.addTab(lw, "Load")
+
+        # --- Line ---
+        nw = QtWidgets.QWidget(); nf = QtWidgets.QFormLayout(nw)
+        self.pn_from = QtWidgets.QComboBox(); self.pn_to = le("new or existing bus")
+        self.pn_len = le("length"); self.pn_units = QtWidgets.QComboBox()
+        self.pn_units.addItems(["ft", "m", "km", "mi", "kft"])
+        self.pn_tmpl = QtWidgets.QComboBox()
+        self.pn_x = le("X"); self.pn_y = le("Y")
+        b2 = QtWidgets.QPushButton("Add proposed line"); b2.clicked.connect(self.apply_line_proposal)
+        for lbl, wid in [("From bus", self.pn_from), ("To bus", self.pn_to), ("Length", self.pn_len),
+                         ("Units", self.pn_units), ("Conductor (template line)", self.pn_tmpl),
+                         ("New bus X", self.pn_x), ("New bus Y", self.pn_y)]:
+            nf.addRow(lbl, wid)
+        nf.addRow(b2); tabs.addTab(nw, "Line")
+
+        # --- Cut-in ---
+        cw = QtWidgets.QWidget(); cf = QtWidgets.QFormLayout(cw)
+        self.pc_line = QtWidgets.QComboBox()
+        self.pc_name = le("new bus name"); self.pc_x = le("X"); self.pc_y = le("Y")
+        self.pc_la = le("A→X length"); self.pc_lb = le("X→B length")
+        self.pc_kw = le("tap kW (opt)"); self.pc_kvar = le("tap kvar (opt)")
+        b3 = QtWidgets.QPushButton("Apply cut-in"); b3.clicked.connect(self.apply_cutin_proposal)
+        for lbl, wid in [("Line to cut", self.pc_line), ("New bus", self.pc_name),
+                         ("New bus X", self.pc_x), ("New bus Y", self.pc_y),
+                         ("A→X length", self.pc_la), ("X→B length", self.pc_lb),
+                         ("Tap kW", self.pc_kw), ("Tap kvar", self.pc_kvar)]:
+            cf.addRow(lbl, wid)
+        cf.addRow(b3); tabs.addTab(cw, "Cut-in")
+
+        lay.addWidget(tabs)
+        lay.addWidget(QtWidgets.QLabel("Before → after:"))
+        self.prop_delta = QtWidgets.QPlainTextEdit(); self.prop_delta.setReadOnly(True)
+        self.prop_delta.setMaximumHeight(150); lay.addWidget(self.prop_delta)
+        return w
+
+    def _populate_proposal_inputs(self):
+        buses = sorted(self.feeder.buses().keys())
+        lines = self.feeder.elements().get("Lines", [])
+        for c in (self.pl_bus, self.pn_from):
+            c.clear(); c.addItems(buses)
+        self.pn_tmpl.clear(); self.pn_tmpl.addItems(lines)
+        self.pc_line.clear(); self.pc_line.addItems(lines)
+
+    def _apply_proposal(self, fn):
+        """Run a proposal function returning (ok,msg); show before/after delta."""
+        if not self.solved:
+            self._log("! solve the power flow first"); return
+        before = self.feeder.snapshot()
+        ok, msg = fn()
+        if not ok:
+            self._log(f"! proposal rejected: {msg}"); return
+        self.feeder.solve(); self.solved = self.feeder.converged
+        after = self.feeder.snapshot()
+        self._populate_tree(); self._populate_proposal_inputs()
+        self._populate_fault_buses(); self._refresh_edit_log(); self._refresh_results()
+        self._show_delta(before, after)
+        self._log(f"proposal applied: {msg}")
+
+    def _show_delta(self, b, a):
+        def f(x):
+            return "n/a" if x is None else f"{x:.4f}"
+        lines = [f"losses:  {b['losses_kw']:.1f} → {a['losses_kw']:.1f} kW "
+                 f"({a['losses_kw'] - b['losses_kw']:+.1f})",
+                 f"Vmin:    {f(b['vmin'])} → {f(a['vmin'])} pu",
+                 f"Vmax:    {f(b['vmax'])} → {f(a['vmax'])} pu", ""]
+        # buses that moved most (or new buses)
+        moved = []
+        for bus, phs in a["voltages"].items():
+            bv = b["voltages"].get(bus, {})
+            for ph, v in phs.items():
+                ov = bv.get(ph)
+                if ov is None:
+                    moved.append((bus, ph, None, v, 99))
+                else:
+                    moved.append((bus, ph, ov, v, abs(v - ov)))
+        moved.sort(key=lambda t: -t[4])
+        lines.append("largest voltage changes:")
+        for bus, ph, ov, v, _ in moved[:6]:
+            o = "new" if ov is None else f"{ov:.4f}"
+            lines.append(f"  {bus}.{ph}: {o} → {v:.4f} pu")
+        self.prop_delta.setPlainText("\n".join(lines))
+
+    def apply_load_proposal(self):
+        ph = self.pl_phase.currentText()
+        phn = None if ph == "3-phase" else {"a": 1, "b": 2, "c": 3}[ph]
+        self._apply_proposal(lambda: self.feeder.add_load(
+            self.pl_bus.currentText(), _f(self.pl_kw.text()), _f(self.pl_kvar.text()), phn))
+
+    def apply_line_proposal(self):
+        xy = None
+        if self.pn_x.text() and self.pn_y.text():
+            xy = (_f(self.pn_x.text()), _f(self.pn_y.text()))
+        units = {"none": 0, "mi": 1, "km": 2, "kft": 3, "m": 4, "ft": 5}[self.pn_units.currentText()]
+        self._apply_proposal(lambda: self.feeder.add_line(
+            self.pn_from.currentText(), self.pn_to.text().strip(), _f(self.pn_len.text()),
+            units, self.pn_tmpl.currentText(), xy))
+
+    def apply_cutin_proposal(self):
+        xy = (_f(self.pc_x.text()), _f(self.pc_y.text()))
+        self._apply_proposal(lambda: self.feeder.cut_in(
+            self.pc_line.currentText(), self.pc_name.text().strip(), xy,
+            _f(self.pc_la.text()), _f(self.pc_lb.text()),
+            _f(self.pc_kw.text()), _f(self.pc_kvar.text())))
+
+    def _plots_panel(self):
+        w = QtWidgets.QWidget(); lay = QtWidgets.QVBoxLayout(w)
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(QtWidgets.QLabel("Plot:"))
+        self.plot_kind = QtWidgets.QComboBox()
+        self.plot_kind.addItems(["Voltage profile", "Voltage unbalance (VUF)"])
+        self.plot_kind.currentIndexChanged.connect(self._refresh_plot)
+        row.addWidget(self.plot_kind)
+        b = QtWidgets.QPushButton("Save PNG…"); b.clicked.connect(self._save_plot)
+        row.addWidget(b); row.addStretch(1)
+        lay.addLayout(row)
+        self.plot_canvas = PlotCanvas()
+        lay.addWidget(self.plot_canvas)
+        return w
+
+    def _refresh_plot(self):
+        if not self.solved:
+            return
+        dist = self.feeder.bus_distances()
+        if self.plot_kind.currentIndex() == 0:
+            self.plot_canvas.voltage_profile(dist, self.feeder.bus_voltages_pu())
+        else:
+            self.plot_canvas.vuf_profile(dist, self.feeder.voltage_unbalance())
+
+    def _save_plot(self):
+        if not self.solved:
+            self._log("! solve the power flow first"); return
+        base = os.path.dirname(self.path) if self.path else HERE
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Save plot", os.path.join(base, "voltage_profile.png"), "PNG (*.png)")
+        if path:
+            self.plot_canvas.save(path); self._log(f"saved {os.path.basename(path)}")
+
+    def _on_bus_selected(self, bus):
+        idx = self.fault_bus.findText(bus)
+        if idx >= 0:
+            self.fault_bus.setCurrentIndex(idx)
+        self._set_status(f"selected bus: {bus}")
+
+    def _on_tree_click(self, item, _col):
+        txt = item.text(0)
+        parent = item.parent()
+        if not parent:
+            return
+        cat = parent.text(0)
+        if cat.startswith("Buses"):
+            self.schematic.select(txt); self._on_bus_selected(txt)
+            self._sel_ref = None
+            return
+        typ = {"Lines": "Line", "Transformers": "Transformer", "Loads": "Load",
+               "Capacitors": "Capacitor", "Regulators": "RegControl"}.get(
+                   cat.split(" ")[0])
+        if typ:
+            self._sel_ref = f"{typ}.{txt}"
+            self.edit_cmd.setText(f"{self._sel_ref} ")
+            self.edit_cmd.setFocus()
+            self._set_status(f"selected {self._sel_ref} — add 'property=value' and Apply")
+
+    def _log(self, msg):
+        self.log.appendPlainText(msg)
+
+    def _set_status(self, msg):
+        self._status.showMessage(msg)
+
+    def _about(self):
+        QtWidgets.QMessageBox.about(
+            self, "About PySPA",
+            "PySPA — phase-frame distribution analysis.\n"
+            "Path 1: OpenDSS canonical model + PySide6 GUI; "
+            "IEC 60909 faults via pandapower adapter.")
+
+
+def main():
+    argv = [a for a in sys.argv[1:] if not a.startswith("--")]
+    render = None
+    if "--render" in sys.argv:
+        render = sys.argv[sys.argv.index("--render") + 1]
+        argv = [a for a in argv if a != render]
+    feeder_path = argv[0] if argv else (SAMPLE if os.path.exists(SAMPLE) else None)
+
+    app = QtWidgets.QApplication(sys.argv)
+    app.setStyleSheet(STYLE)
+    win = MainWindow()
+    win.show()
+    app.processEvents()                 # let docks/central view take their real size
+    if feeder_path:
+        win.open_file(feeder_path)
+        win.solve()
+
+    if render:
+        app.processEvents()
+        win.grab().save(render)
+        print(f"rendered {render}")
+        return 0
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

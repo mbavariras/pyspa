@@ -1,1 +1,136 @@
-# pyspa
+# PySPA — Python System Power Analysis
+
+**An open-source desktop workbench for phase-frame analysis of electrical power
+*distribution* networks, built for planning.**
+
+PySPA loads an OpenDSS feeder, solves the unbalanced (phase-frame) power flow,
+and gives a distribution engineer the things a planning study actually needs:
+per-phase voltages with unbalance, fault levels of every type at every bus,
+what-if network proposals with before/after deltas, load-growth and N-1
+contingency screening, voltage/unbalance profiles, and exportable reports.
+
+![PySPA main window](docs/images/screenshot.png)
+
+[![validation](https://github.com/mbavariras/pyspa/actions/workflows/ci.yml/badge.svg)](https://github.com/mbavariras/pyspa/actions/workflows/ci.yml)
+![python](https://img.shields.io/badge/python-3.11%2B-blue)
+![license](https://img.shields.io/badge/license-MIT-green)
+
+---
+
+## Why PySPA
+
+Most accessible power-flow GUIs are transmission-oriented and positive-sequence.
+Distribution feeders are unbalanced, multi-phase, full of single-phase laterals,
+and regulated — so planning them well needs a *phase-frame* tool. PySPA is built
+to **analyse a given feeder deeply** (voltages, faults, contingencies, what-ifs)
+rather than to draft networks from scratch.
+
+The engine is not reinvented: PySPA stands on **OpenDSS** (the canonical model and
+phase-frame solver) and **pandapower** (IEC 60909 short-circuit), and wraps them in
+a purpose-built **PySide6** interface. See [Architecture](#architecture).
+
+## Features
+
+- **Power flow** — unbalanced phase-frame solve; status line with convergence,
+  losses, voltage range and regulator taps.
+- **Schematic** — feeder drawn from bus coordinates, nodes voltage-banded and
+  clickable.
+- **Voltages** — per-phase magnitude **and angle** (mag ∠°), plus **%VUF** (IEC
+  negative-sequence unbalance factor), colour-banded to planning limits.
+- **Fault studies** — 3-phase, SLG, LL and DLG at **any** bus, including
+  single-phase laterals, in the phase domain; **IEC 60909** reference (via
+  pandapower) for three-phase backbone buses.
+- **Model editing** — apply OpenDSS edits and switching (enable/disable), with an
+  edit log and revert.
+- **What-if proposals** — add a proposed load, a proposed line to a new/existing
+  bus, or a **cut-in** (split a line at a new bus), each with a before → after
+  delta on losses, voltage range and affected buses. Proposals stack.
+- **Scenario analysis** — **load-growth sweep** (finds the load level that first
+  breaches voltage limits) and **N-1 contingency** screening (ranks outages by
+  load lost / undervoltage / line loading).
+- **Plots** — voltage-vs-distance and VUF-vs-distance profiles with limit bands.
+- **Export** — CSV (voltages, flows, faults), a Markdown analysis report, and PNG
+  plots.
+
+## Validated
+
+PySPA ships with a **pytest validation harness** (48 tests) that checks the
+physics, not just that the code runs:
+
+- Phase-domain fault formulas (3φ/SLG/LL/DLG) agree with OpenDSS explicit faults to
+  **< 0.01 %**.
+- The IEC 60909 adapter is cross-checked against OpenDSS on an impedance-increment
+  (c-factor-free) basis.
+- %VUF matches OpenDSS's own sequence voltages to **machine precision**.
+- Bus-distance tracing matches OpenDSS's EnergyMeter where line units are explicit.
+- Three published feeders — **IEEE 13, 34 and 123-node** — pass physical-invariant
+  and golden-snapshot regression tests.
+
+```bash
+cd pyspa_validation
+python -m pytest        # 48 passing
+```
+
+## Install & run
+
+```bash
+git clone https://github.com/mbavariras/pyspa.git
+cd pyspa
+pip install -r requirements.txt
+
+cd pyspa
+python app.py                       # opens the bundled IEEE-13 sample
+python app.py path/to/feeder.dss    # open your own OpenDSS feeder
+```
+
+Requires Python 3.11+. Dependencies: OpenDSSDirect.py, pandapower, PySide6,
+matplotlib, numpy.
+
+## Architecture
+
+PySPA follows **Path 1** of its design record (ADR-0001): one canonical model, no
+duplicate network state.
+
+| Concern | Component |
+|---|---|
+| Canonical model + phase-frame power flow | **OpenDSS** (OpenDSSDirect.py) |
+| IEC 60909 short-circuit | **pandapower** adapter (`pyspa/faults.py`) |
+| Detailed phase-domain faults | OpenDSS explicit faults (validated reference) |
+| Desktop GUI | **PySide6** (`pyspa/app.py`) |
+
+```
+pyspa/              the application
+  app.py            QMainWindow: menus, docks, workflow
+  model.py          Feeder — OpenDSS-native wrapper (voltages, flows, edits,
+                    proposals, scenarios, distances, unbalance)
+  faults.py         IEC 60909 adapter + phase-domain fault calculator
+  plots.py          matplotlib profiles       widgets.py  schematic view
+  export.py         CSV / Markdown export      13Bus/ 34Bus/ 123Bus/  samples
+pyspa_validation/   the pytest harness, feeders and golden references
+docs/               findings memos and screenshots
+```
+
+## Status & roadmap
+
+The MVP (Phases 0–2 of the PRD) plus several planning features are complete:
+power flow, schematic, all fault types, editing, proposals, scenarios, voltage
+angle, %VUF, plotting, export, and IEEE-13/34/123 validation.
+
+Planned next: phasor/heat-map plots, structured-file import beyond `.dss`,
+dedicated topology-issue detection, a pip-installable package, and the later-phase
+modelling work (DER/inverters, load allocation, line-geometry parameter
+calculation).
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). The one firm rule: **changes that touch the
+analysis must keep the validation harness green**, and new physics should come with
+a test that checks it against an independent reference.
+
+## Licence
+
+[MIT](LICENSE) © 2026 S. Mbavarira. Built in Harare, Zimbabwe, for distribution
+planning work.
+
+PySPA builds on OpenDSS (EPRI, BSD), pandapower (BSD-3-Clause) and Qt for Python /
+PySide6 (LGPL). Their licences govern those components.

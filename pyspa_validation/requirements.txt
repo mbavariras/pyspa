@@ -1,0 +1,4 @@
+# PySPA validation harness dependencies (model + fault level; no GUI needed)
+OpenDSSDirect.py>=0.9
+pandapower>=2.14
+pytest>=7

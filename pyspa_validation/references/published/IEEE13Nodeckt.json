@@ -1,0 +1,25 @@
+{
+  "provenance": {
+    "source": "Widely-published IEEE 13 Node Test Feeder solution (W. H. Kersting / IEEE PES Distribution System Analysis Subcommittee, 'IEEE 13 Node Test Feeder').",
+    "authoritative_file": "https://cmte.ieee.org/pes-testfeeders/resources/ -> feeder13.zip (Excel/Word). Could NOT be machine-fetched in this environment; transcribed from the widely-reproduced published table.",
+    "validation": "Cross-checked against OpenDSS at the published regulator taps (10/8/11): worst per-phase deviation 0.14%, confirming the transcription. Re-verify against feeder13.zip before using for certification.",
+    "regulator_taps_published": {"reg1": 10, "reg2": 8, "reg3": 11},
+    "units": "per-unit voltage magnitude on each node's kV base; null = phase not present"
+  },
+  "voltages_pu": {
+    "650":  {"1": 1.0000, "2": 1.0000, "3": 1.0000},
+    "rg60": {"1": 1.0625, "2": 1.0500, "3": 1.0687},
+    "632":  {"1": 1.0210, "2": 1.0420, "3": 1.0174},
+    "633":  {"1": 1.0180, "2": 1.0401, "3": 1.0148},
+    "634":  {"1": 0.9940, "2": 1.0218, "3": 0.9960},
+    "645":  {"2": 1.0329, "3": 1.0155},
+    "646":  {"2": 1.0311, "3": 1.0134},
+    "671":  {"1": 0.9900, "2": 1.0529, "3": 0.9778},
+    "680":  {"1": 0.9900, "2": 1.0529, "3": 0.9778},
+    "684":  {"1": 0.9881, "3": 0.9758},
+    "611":  {"3": 0.9738},
+    "652":  {"1": 0.9825},
+    "692":  {"1": 0.9900, "2": 1.0529, "3": 0.9777},
+    "675":  {"1": 0.9835, "2": 1.0553, "3": 0.9758}
+  }
+}

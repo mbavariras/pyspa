@@ -1,0 +1,460 @@
+"""PySPA prototype — OpenDSS-native canonical model.
+
+Per the Phase-0 finding, the OpenDSS circuit IS the canonical model (it is
+natively phase-explicit). This thin wrapper exposes the feeder to the rest of
+the application without inventing a second, lossy data model.
+"""
+from __future__ import annotations
+import opendssdirect as dss
+
+
+class Feeder:
+    """A loaded, solved OpenDSS feeder, queried in phase-frame detail."""
+
+    def __init__(self) -> None:
+        self.path: str | None = None
+        self.name: str = ""
+        self.converged: bool = False
+        self.edits: list[str] = []          # OpenDSS Edit commands applied since load
+        self.proposed_coords: dict = {}     # new-bus name -> (x, y) for the schematic
+
+    # ---- lifecycle -------------------------------------------------------
+    def load(self, dss_path: str) -> "Feeder":
+        dss.Text.Command("Clear")
+        dss.Text.Command(f'Redirect "{dss_path}"')
+        dss.Text.Command("Set ControlMode=Static")
+        self.path = dss_path
+        self.name = dss.Circuit.Name()
+        self.edits = []
+        self.proposed_coords = {}
+        return self
+
+    def edit(self, cmd: str):
+        """Apply an OpenDSS Edit command to the live circuit and record it.
+
+        Returns (ok, message). The command is validated by OpenDSS; on error the
+        edit is not recorded. Marks the model unsolved (re-solve to see effects).
+        """
+        cmd = cmd.strip()
+        if not cmd:
+            return False, "empty command"
+        if not cmd.lower().startswith("edit "):
+            cmd = "Edit " + cmd
+        target = cmd[5:].strip().split()[0] if len(cmd) > 5 else ""
+        if "." not in target:
+            return False, f"expected 'Type.name property=value', got: {cmd[5:]}"
+        if dss.Circuit.SetActiveElement(target) < 0:
+            return False, f"element not found: {target}"
+        try:
+            dss.Text.Command(cmd)
+            err = dss.Error.Description()
+            if err:
+                return False, err
+            self.edits.append(cmd)
+            self.converged = False
+            return True, "ok"
+        except Exception as e:                  # noqa
+            return False, str(e)
+
+    def reapply_edits(self) -> None:
+        """Re-apply the recorded edits to the current circuit (used after an
+        internal reload, e.g. a fault study, so edits are preserved)."""
+        for cmd in self.edits:
+            dss.Text.Command(cmd)
+        if self.edits:
+            dss.Text.Command("CalcVoltageBases")
+
+    def revert(self) -> "Feeder":
+        """Reload the original feeder, discarding all edits."""
+        if self.path:
+            self.load(self.path)
+        return self
+
+    # ---- proposals (what-if planning) -----------------------------------
+    def _bus_kv_ll(self, bus: str) -> float:
+        dss.Circuit.SetActiveBus(bus)
+        return dss.Bus.kVBase() * (3 ** 0.5)
+
+    def _apply_coords(self) -> None:
+        for b, (x, y) in self.proposed_coords.items():
+            if dss.Circuit.SetActiveBus(b) >= 0:
+                dss.Bus.X(x); dss.Bus.Y(y)
+
+    def _finalise(self) -> None:
+        """After a structural change: recompute bases, restore coords, mark unsolved."""
+        dss.Text.Command("CalcVoltageBases")
+        self.converged = False
+
+    def _next_name(self, prefix: str) -> str:
+        n = sum(1 for c in self.edits if prefix in c) + 1
+        return f"{prefix}{n}"
+
+    def add_load(self, bus: str, kw: float, kvar: float = 0.0, phase: int | None = None):
+        """Propose a load at an existing bus. phase=None -> 3-phase wye; else 1-phase."""
+        if dss.Circuit.SetActiveBus(bus) < 0:
+            return False, f"bus not found: {bus}"
+        name = self._next_name("prop_load_")
+        if phase:
+            kv = self._bus_kv_ll(bus) / (3 ** 0.5)
+            cmd = (f"New Load.{name} bus1={bus}.{phase} phases=1 conn=wye "
+                   f"kV={kv:.4f} kW={kw} kvar={kvar} model=1")
+        else:
+            cmd = (f"New Load.{name} bus1={bus} phases=3 conn=wye "
+                   f"kV={self._bus_kv_ll(bus):.4f} kW={kw} kvar={kvar} model=1")
+        try:
+            dss.Text.Command(cmd)
+        except Exception as e:  # noqa
+            return False, str(e)
+        self.edits.append(cmd); self._finalise()
+        return True, name
+
+    def _line_spec(self, line_name: str):
+        """Effective per-length R/X/C matrices (unit-correct), units, phases, buses."""
+        try:
+            dss.Lines.Name(line_name)
+        except Exception:  # noqa
+            return None
+        if dss.Lines.Name().lower() != line_name.lower():
+            return None
+        n = dss.Lines.Phases()
+
+        def m(flat):
+            return "(" + " | ".join(" ".join(f"{flat[i * n + j]:.8f}"
+                    for j in range(i + 1)) for i in range(n)) + ")"
+        return dict(R=m(dss.Lines.RMatrix()), X=m(dss.Lines.XMatrix()),
+                    C=m(dss.Lines.CMatrix()), units=dss.Lines.Units(),
+                    phases=n, bus1=dss.Lines.Bus1(), bus2=dss.Lines.Bus2(),
+                    length=dss.Lines.Length())
+
+    def add_line(self, from_bus: str, to_bus: str, length: float, units: int,
+                 template_line: str, to_xy=None):
+        """Propose a line from `from_bus` to `to_bus` (which may be new), using the
+        R/X/C of an existing line as the conductor template (avoids linecode/unit
+        pitfalls). If `to_xy` is given the new bus is placed there on the schematic."""
+        if dss.Circuit.SetActiveBus(from_bus) < 0:
+            return False, f"bus not found: {from_bus}"
+        spec = self._line_spec(template_line)
+        if spec is None:
+            return False, f"template line not found: {template_line}"
+        name = self._next_name("prop_line_")
+        nodes = ".".join(str(i) for i in range(1, spec["phases"] + 1))
+        cmd = (f"New Line.{name} bus1={from_bus} bus2={to_bus}.{nodes} "
+               f"phases={spec['phases']} rmatrix={spec['R']} xmatrix={spec['X']} "
+               f"cmatrix={spec['C']} length={length} units={units}")
+        try:
+            dss.Text.Command(cmd)
+        except Exception as e:  # noqa
+            return False, str(e)
+        self.edits.append(cmd)
+        if to_xy:
+            self.proposed_coords[to_bus.lower()] = to_xy
+        self._finalise()
+        return True, name
+
+    def cut_in(self, line_name: str, x_bus: str, x_xy, len_a: float, len_b: float,
+               tap_kw: float = 0.0, tap_kvar: float = 0.0):
+        """Insert new bus `x_bus` into `line_name`, splitting it into two segments
+        of the given (independent, real routed) lengths, and optionally tap a load
+        at the new bus. Segments use the original line's effective impedance, so a
+        length-preserving split reproduces the original; longer routing raises
+        impedance (the realistic case)."""
+        spec = self._line_spec(line_name)
+        if spec is None:
+            return False, f"line not found: {line_name}"
+        nodes = ".".join(str(i) for i in range(1, spec["phases"] + 1))
+        a = self._next_name("prop_cutin_")
+        cmds = [
+            f"New Line.{a}_a bus1={spec['bus1']} bus2={x_bus}.{nodes} "
+            f"phases={spec['phases']} rmatrix={spec['R']} xmatrix={spec['X']} "
+            f"cmatrix={spec['C']} length={len_a} units={spec['units']}",
+            f"New Line.{a}_b bus1={x_bus}.{nodes} bus2={spec['bus2']} "
+            f"phases={spec['phases']} rmatrix={spec['R']} xmatrix={spec['X']} "
+            f"cmatrix={spec['C']} length={len_b} units={spec['units']}",
+            f"Edit Line.{line_name} enabled=no",
+        ]
+        try:
+            for c in cmds:
+                dss.Text.Command(c)
+        except Exception as e:  # noqa
+            return False, str(e)
+        self.edits.extend(cmds)
+        self.proposed_coords[x_bus.lower()] = x_xy
+        self._finalise()
+        if tap_kw or tap_kvar:
+            dss.Text.Command("CalcVoltageBases")     # so x_bus has a base for the load kv
+            ok, msg = self.add_load(x_bus, tap_kw, tap_kvar)
+            if not ok:
+                return False, f"cut-in ok but tap load failed: {msg}"
+        return True, a
+
+    def solve(self) -> bool:
+        dss.Solution.Solve()
+        self.converged = dss.Solution.Converged()
+        if self.proposed_coords:
+            self._apply_coords()
+        return self.converged
+
+    # ---- scenario analysis (planning) -----------------------------------
+    def _restore_base(self):
+        """Cleanly restore the base case after a scenario (a fresh reload avoids
+        leftover regulator/control state from the repeated solves), preserving any
+        applied edits/proposals."""
+        dss.Text.Command("Clear")
+        dss.Text.Command(f'Redirect "{self.path}"')
+        dss.Text.Command("Set ControlMode=Static")
+        for c in self.edits:
+            dss.Text.Command(c)
+        if self.edits:
+            dss.Text.Command("CalcVoltageBases")
+        dss.Solution.Solve()
+        self.converged = dss.Solution.Converged()
+        if self.proposed_coords:
+            self._apply_coords()
+
+    def load_growth_sweep(self, start=1.0, stop=1.5, step=0.05, vmin_limit=0.95):
+        """Scale all loads (global LoadMult) across a range; record losses and the
+        minimum voltage, and find the first multiplier that breaches vmin_limit.
+        Respects any applied edits/proposals (they scale with the sweep)."""
+        rows = []
+        first_violation = None
+        n = int(round((stop - start) / step)) + 1
+        for k in range(n):
+            m = round(start + k * step, 4)
+            dss.Text.Command(f"Set LoadMult={m}")
+            dss.Solution.Solve()
+            conv = dss.Solution.Converged()
+            vals = [v for v in dss.Circuit.AllBusMagPu() if v > 0.01]
+            vmin = min(vals) if vals else None
+            p, q = dss.Circuit.Losses()
+            rows.append({"mult": m, "losses_kw": p / 1000.0, "vmin": vmin, "converged": conv})
+            if conv and vmin is not None and vmin < vmin_limit and first_violation is None:
+                first_violation = m
+        self._restore_base()
+        return {"rows": rows, "first_violation": first_violation, "vmin_limit": vmin_limit}
+
+    def _max_line_loading(self):
+        """Worst line current loading (% of normamps) over enabled, rated lines."""
+        worst = 0.0
+        i = dss.Lines.First()
+        while i:
+            na = dss.Lines.NormAmps()
+            nm = dss.Lines.Name()
+            dss.Circuit.SetActiveElement("Line." + nm)
+            if na > 0 and dss.CktElement.Enabled():
+                cur = dss.CktElement.CurrentsMagAng()
+                imax = max(cur[0:2 * dss.Lines.Phases():2]) if cur else 0.0
+                worst = max(worst, imax / na)
+            i = dss.Lines.Next()
+        return worst * 100.0
+
+    def n_minus_1(self, vmin_limit=0.95, island_limit=0.5):
+        """Disable each line in turn and record the consequences: buses lost
+        (islanded), buses undervoltage, worst line loading, and losses. Ranked by
+        severity. On a radial feeder every contingency islands its downstream, so
+        the ranking shows which lines cut off the most load."""
+        names = []
+        i = dss.Lines.First()
+        while i:
+            names.append(dss.Lines.Name()); i = dss.Lines.Next()
+        results = []
+        for ln in names:
+            dss.Text.Command(f"Edit Line.{ln} enabled=no")
+            dss.Solution.Solve()
+            conv = dss.Solution.Converged()
+            vpu = self.bus_voltages_pu()
+            islanded, undervolt = [], []
+            for b, phs in vpu.items():
+                vals = list(phs.values())
+                if not vals:
+                    continue
+                if max(vals) < island_limit:
+                    islanded.append(b)
+                elif min(vals) < vmin_limit:
+                    undervolt.append(b)
+            p, q = dss.Circuit.Losses()
+            results.append({"line": ln, "converged": conv,
+                            "n_islanded": len(islanded), "islanded": islanded,
+                            "n_undervolt": len(undervolt), "undervolt": undervolt,
+                            "max_loading": self._max_line_loading(),
+                            "losses_kw": p / 1000.0})
+            dss.Text.Command(f"Edit Line.{ln} enabled=yes")
+        self._restore_base()
+        results.sort(key=lambda r: (-r["n_islanded"], -r["n_undervolt"], -r["max_loading"]))
+        return results
+
+    # ---- queries ---------------------------------------------------------
+    def snapshot(self) -> dict:
+        """Capture the current solved state for before/after comparison."""
+        s = self.summary()
+        return {"losses_kw": s["losses_kw"], "vmin": s["vmin"], "vmax": s["vmax"],
+                "voltages": self.bus_voltages_pu()}
+
+    def losses_kw_kvar(self):
+        p, q = dss.Circuit.Losses()          # returned in W, var
+        return p / 1000.0, q / 1000.0
+
+    def buses(self) -> dict:
+        out = {}
+        for b in dss.Circuit.AllBusNames():
+            dss.Circuit.SetActiveBus(b)
+            out[b.lower()] = {
+                "phases": sorted(dss.Bus.Nodes()),
+                "x": dss.Bus.X(), "y": dss.Bus.Y(),
+                "kvbase": dss.Bus.kVBase(),
+            }
+        return out
+
+    def bus_voltages_pu(self) -> dict:
+        """{bus: {phase:int -> Vpu}} on each bus's own kV base."""
+        out = {}
+        for n, v in zip(dss.Circuit.AllNodeNames(), dss.Circuit.AllBusMagPu()):
+            bus, ph = n.split(".")
+            out.setdefault(bus.lower(), {})[int(ph)] = v
+        return out
+
+    def bus_angles(self) -> dict:
+        """{bus: {phase:int -> angle_deg}} per-phase voltage angle."""
+        import math
+        out = {}
+        for bus in dss.Circuit.AllBusNames():
+            dss.Circuit.SetActiveBus(bus)
+            nodes = list(dss.Bus.Nodes())
+            pv = dss.Bus.PuVoltage()
+            d = {}
+            for k, ph in enumerate(nodes):
+                if ph in (1, 2, 3):
+                    d[ph] = math.degrees(math.atan2(pv[2 * k + 1], pv[2 * k]))
+            out[bus.lower()] = d
+        return out
+
+    def voltage_unbalance(self) -> dict:
+        """{bus: %VUF} — IEC negative-sequence unbalance factor |V2|/|V1|*100,
+        for three-phase buses only. Matches OpenDSS SeqVoltages (validated)."""
+        out = {}
+        for bus in dss.Circuit.AllBusNames():
+            dss.Circuit.SetActiveBus(bus)
+            if {1, 2, 3} <= set(dss.Bus.Nodes()):
+                seq = dss.Bus.SeqVoltages()      # [V0, V1, V2] magnitudes
+                if len(seq) >= 3 and seq[1] > 0:
+                    out[bus.lower()] = seq[2] / seq[1] * 100.0
+        return out
+
+    def bus_distances(self) -> dict:
+        """{bus: distance_km from the source}, traced over lines (with length)
+        and transformers/regulators (zero length). Radial feeders have a unique
+        path, so a breadth-first trace gives the correct cumulative distance.
+
+        Line units follow the OpenDSS enum (1=mi, 2=kFt, 3=km, 4=m, 5=ft, ...).
+        When a line's units are 'none' the linecode units are used; if those are
+        also unspecified (as in the IEEE-123 model) kFt is assumed — the IEEE test
+        feeder convention. Distances match OpenDSS's EnergyMeter exactly where
+        units are explicit (validated on IEEE-13 and IEEE-34)."""
+        import collections
+        u2km = {1: 1.60934, 2: 0.3048, 3: 1.0, 4: 0.001,
+                5: 0.0003048, 6: 2.54e-5, 7: 1e-5}
+        adj = collections.defaultdict(list)
+        i = dss.Lines.First()
+        while i:
+            name = dss.Lines.Name()
+            u = dss.Lines.Units()
+            if u == 0:                                  # none -> linecode units
+                lc = dss.Lines.LineCode()
+                if lc:
+                    dss.LineCodes.Name(lc); u = int(dss.LineCodes.Units())
+                    dss.Lines.Name(name)                # restore active line
+                u = u or 2                              # still none -> kFt (IEEE convention)
+            w = dss.Lines.Length() * u2km.get(u, 0.3048)
+            b1 = dss.Lines.Bus1().split(".")[0].lower()
+            b2 = dss.Lines.Bus2().split(".")[0].lower()
+            adj[b1].append((b2, w)); adj[b2].append((b1, w))
+            i = dss.Lines.Next()
+        i = dss.Transformers.First()
+        while i:
+            dss.Circuit.SetActiveElement("Transformer." + dss.Transformers.Name())
+            bs = [b.split(".")[0].lower() for b in dss.CktElement.BusNames()]
+            for k in range(len(bs) - 1):
+                adj[bs[k]].append((bs[k + 1], 0.0)); adj[bs[k + 1]].append((bs[k], 0.0))
+            i = dss.Transformers.Next()
+        dss.Vsources.First()
+        dss.Circuit.SetActiveElement("Vsource." + dss.Vsources.Name())
+        src = dss.CktElement.BusNames()[0].split(".")[0].lower()
+        dist = {src: 0.0}; q = collections.deque([src])
+        while q:
+            u = q.popleft()
+            for v, w in adj[u]:
+                if v not in dist:
+                    dist[v] = dist[u] + w; q.append(v)
+        return dist
+
+    def lines(self) -> list:
+        out = []
+        i = dss.Lines.First()
+        while i:
+            out.append({
+                "name": dss.Lines.Name(),
+                "bus1": dss.Lines.Bus1().split(".")[0].lower(),
+                "bus2": dss.Lines.Bus2().split(".")[0].lower(),
+                "phases": dss.Lines.Phases(),
+            })
+            i = dss.Lines.Next()
+        return out
+
+    def regulator_taps(self) -> dict:
+        out = {}
+        i = dss.RegControls.First()
+        while i:
+            out[dss.RegControls.Name()] = dss.RegControls.TapNumber()
+            i = dss.RegControls.Next()
+        return out
+
+    def line_flows(self) -> list:
+        """Per-line sending-end P/Q (kW/kvar) and max phase current (A)."""
+        out = []
+        i = dss.Lines.First()
+        while i:
+            name = dss.Lines.Name()
+            dss.Circuit.SetActiveElement("Line." + name)
+            powers = dss.CktElement.Powers()          # [P1,Q1,P2,Q2,...] per terminal
+            nt = dss.CktElement.NumPhases()
+            p = sum(powers[0:2 * nt:2])
+            q = sum(powers[1:2 * nt:2])
+            currents = dss.CktElement.CurrentsMagAng()  # [mag,ang,...]
+            imag = max(currents[0:2 * nt:2]) if currents else 0.0
+            out.append({"name": name,
+                        "bus1": dss.Lines.Bus1().split(".")[0].lower(),
+                        "bus2": dss.Lines.Bus2().split(".")[0].lower(),
+                        "kw": p, "kvar": q, "amps": imag})
+            i = dss.Lines.Next()
+        return out
+
+    def elements(self) -> dict:
+        """Inventory for the model browser: {category: [names]}."""
+        def names(iterator):
+            out = []
+            i = iterator.First()
+            while i:
+                out.append(iterator.Name())
+                i = iterator.Next()
+            return out
+        return {
+            "Buses": sorted(b.lower() for b in dss.Circuit.AllBusNames()),
+            "Lines": names(dss.Lines),
+            "Transformers": names(dss.Transformers),
+            "Loads": names(dss.Loads),
+            "Capacitors": names(dss.Capacitors),
+            "Regulators": names(dss.RegControls),
+        }
+
+    def voltage_range(self):
+        vals = [v for ph in self.bus_voltages_pu().values() for v in ph.values()]
+        return (min(vals), max(vals)) if vals else (None, None)
+
+    def summary(self) -> dict:
+        p, q = self.losses_kw_kvar()
+        lo, hi = self.voltage_range()
+        return {"name": self.name, "converged": self.converged,
+                "buses": len(self.buses()), "lines": len(self.lines()),
+                "losses_kw": round(p, 1), "losses_kvar": round(q, 1),
+                "vmin": round(lo, 4) if lo else None,
+                "vmax": round(hi, 4) if hi else None,
+                "regulator_taps": self.regulator_taps()}
