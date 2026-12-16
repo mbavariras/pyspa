@@ -2,3 +2,4 @@
 OpenDSSDirect.py>=0.9
 pandapower>=2.14
 pytest>=7
+openpyxl>=3.1
