@@ -15,11 +15,20 @@ import sys
 
 from PySide6 import QtWidgets, QtGui, QtCore
 
-from model import Feeder
-import faults
-import export
-from plots import PlotCanvas
-from widgets import SchematicView, volt_color, PHASE_LABEL, BG, PANEL, GRID, TEXT
+# Imports work both as an installed package (pyspa.app) and when run in place
+# (`python app.py` from inside the package directory).
+try:
+    from pyspa.model import Feeder
+    from pyspa import faults, export
+    from pyspa.plots import PlotCanvas
+    from pyspa.widgets import (SchematicView, volt_color, PHASE_LABEL,
+                               BG, PANEL, GRID, TEXT)
+except ImportError:  # run in place, directory on sys.path
+    from model import Feeder
+    import faults
+    import export
+    from plots import PlotCanvas
+    from widgets import SchematicView, volt_color, PHASE_LABEL, BG, PANEL, GRID, TEXT
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SAMPLE = os.path.join(HERE, "13Bus", "IEEE13Nodeckt.dss")
