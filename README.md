@@ -44,8 +44,9 @@ a purpose-built **PySide6** interface. See [Architecture](#architecture).
   edit log and revert.
 - **What-if proposals** — add a proposed load, a proposed line to a new/existing
   bus, a **cut-in** (split a line at a new bus), or a **DER / PV unit** (rooftop
-  solar — shows the local voltage rise and whether high penetration reverses power
-  flow at the head), each with a before → after delta on losses, voltage range,
+  solar — with optional **smart-inverter Volt-VAR / Volt-Watt control**; shows the
+  local voltage rise, the regulating effect of the inverter, and whether high
+  penetration reverses power flow at the head), each with a before → after delta on losses, voltage range,
   head demand and affected buses. Proposals stack.
 - **Scenario analysis** — **load-growth sweep** (finds the load level that first
   breaches voltage limits) and **N-1 contingency** screening (ranks outages by
@@ -76,7 +77,7 @@ a purpose-built **PySide6** interface. See [Architecture](#architecture).
 
 ## Validated
 
-PySPA ships with a **pytest validation harness** (71 tests) that checks the
+PySPA ships with a **pytest validation harness** (75 tests) that checks the
 physics, not just that the code runs:
 
 - Phase-domain fault formulas (3φ/SLG/LL/DLG) agree with OpenDSS explicit faults to
@@ -90,7 +91,7 @@ physics, not just that the code runs:
 
 ```bash
 cd pyspa_validation
-python -m pytest        # 71 passing
+python -m pytest        # 75 passing
 ```
 
 ## Install & run
@@ -150,8 +151,8 @@ The MVP (Phases 0–2 of the PRD) plus several planning features are complete:
 power flow, schematic, all fault types, editing, proposals, scenarios, voltage
 angle, %VUF, plotting, export, and IEEE-13/34/123 validation.
 
-Planned next: inverter Volt-VAR / Volt-Watt control, a DER sheet in the
-importer, and line-geometry parameter calculation.
+Planned next: a DER sheet in the importer, and line-geometry parameter
+calculation.
 
 ## Contributing
 

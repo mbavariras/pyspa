@@ -24,6 +24,7 @@ class Feeder:
         dss.Text.Command("Clear")
         dss.Text.Command(f'Redirect "{dss_path}"')
         dss.Text.Command("Set ControlMode=Static")
+        dss.Text.Command("Set MaxControlIter=50")
         self.path = dss_path
         self.name = dss.Circuit.Name()
         self.edits = []
@@ -109,34 +110,60 @@ class Feeder:
         self.edits.append(cmd); self._finalise()
         return True, name
 
-    def add_der(self, bus: str, kw: float, pf: float = 1.0, phase: int | None = None):
+    def add_der(self, bus: str, kw: float, pf: float = 1.0, phase: int | None = None,
+                control: str | None = None):
         """Propose a distributed-energy / PV inverter at an existing bus (rooftop
         solar etc.), as a snapshot nameplate injection (irradiance = 1). Modelled
-        as an OpenDSS PVSystem so inverter controls can be added later.
+        as an OpenDSS PVSystem.
 
         pf uses the OpenDSS sign convention: pf = 1 injects real power only;
         pf > 0 (<1) also *injects* reactive, raising voltage further; pf < 0
-        *absorbs* reactive, mitigating the voltage rise — the high-penetration
-        inverter approach. phase=None → 3-phase; else a single-phase unit."""
+        *absorbs* reactive, mitigating the voltage rise. phase=None → 3-phase.
+
+        control adds a smart-inverter mode (IEEE 1547-2018 default curves):
+          'voltvar'  — absorb vars when voltage is high, inject when low;
+          'voltwatt' — curtail real power when voltage is high;
+          'vv_vw'    — both. These override a fixed pf < 1."""
         if dss.Circuit.SetActiveBus(bus) < 0:
             return False, f"bus not found: {bus}"
         if kw <= 0:
             return False, "DER kW must be positive"
+        control = (control or "").lower() or None
+        if control and control not in ("voltvar", "voltwatt", "vv_vw"):
+            return False, f"unknown inverter control: {control}"
         name = self._next_name("prop_der_")
-        kva = kw / abs(pf) if pf and abs(pf) < 1 else kw * 1.1   # inverter headroom
+        # a smart inverter needs reactive headroom; use pf for a fixed-pf unit
+        kva = (kw / abs(pf) if (pf and abs(pf) < 1 and not control) else kw * 1.2)
         if phase:
             kv = self._bus_kv_ll(bus) / (3 ** 0.5)
-            conn = f"{bus}.{phase}"; ph = 1
+            conn = f"{bus}.{phase}"; nph = 1
         else:
-            kv = self._bus_kv_ll(bus); conn = bus; ph = 3
-        cmd = (f"New PVSystem.{name} bus1={conn} phases={ph} kv={kv:.4f} "
-               f"kVA={kva:.4f} Pmpp={kw} irradiance=1 pf={pf} "
-               f"%cutin=0 %cutout=0 vminpu=0.8 vmaxpu=1.2")
+            kv = self._bus_kv_ll(bus); conn = bus; nph = 3
+        cmds = [f"New PVSystem.{name} bus1={conn} phases={nph} kv={kv:.4f} "
+                f"kVA={kva:.4f} Pmpp={kw} irradiance=1 pf={1.0 if control else pf} "
+                f"%cutin=0 %cutout=0 vminpu=0.8 vmaxpu=1.2"]
+        if control in ("voltvar", "vv_vw"):
+            cmds.append(f"New XYcurve.{name}_vv npts=4 "
+                        "Xarray=(0.92,0.98,1.02,1.08) Yarray=(0.44,0,0,-0.44)")
+        if control in ("voltwatt", "vv_vw"):
+            cmds.append(f"New XYcurve.{name}_vw npts=2 Xarray=(1.06,1.10) Yarray=(1.0,0.2)")
+        if control:
+            # a single function uses `mode`; the combined one uses `combimode`
+            sel = ("combimode=VV_VW" if control == "vv_vw"
+                   else f"mode={'VOLTVAR' if control == 'voltvar' else 'VOLTWATT'}")
+            c = (f"New InvControl.{name}_inv {sel} voltage_curvex_ref=rated "
+                 f"DERList=[PVSystem.{name}]")
+            if control in ("voltvar", "vv_vw"):
+                c += f" vvc_curve1={name}_vv"
+            if control in ("voltwatt", "vv_vw"):
+                c += f" voltwatt_curve={name}_vw"
+            cmds.append(c)
         try:
-            dss.Text.Command(cmd)
+            for c in cmds:
+                dss.Text.Command(c)
         except Exception as e:  # noqa
             return False, str(e)
-        self.edits.append(cmd); self._finalise()
+        self.edits.extend(cmds); self._finalise()
         return True, name
 
     def _line_spec(self, line_name: str):
@@ -219,6 +246,13 @@ class Feeder:
         return True, a
 
     def solve(self) -> bool:
+        # Clear any stale OpenDSS global error from a prior operation: its error
+        # state is process-global, and a benign leftover would otherwise surface
+        # on this Solve's error check (reading the description clears it).
+        try:
+            dss.Error.Description()
+        except Exception:  # noqa
+            pass
         dss.Solution.Solve()
         self.converged = dss.Solution.Converged()
         if self.proposed_coords:
@@ -233,6 +267,7 @@ class Feeder:
         dss.Text.Command("Clear")
         dss.Text.Command(f'Redirect "{self.path}"')
         dss.Text.Command("Set ControlMode=Static")
+        dss.Text.Command("Set MaxControlIter=50")
         for c in self.edits:
             dss.Text.Command(c)
         if self.edits:
