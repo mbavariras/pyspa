@@ -132,6 +132,27 @@ def _norm_transformer(r: dict) -> dict:
     }
 
 
+def _norm_regulator(r: dict) -> dict:
+    """A line voltage regulator: a 1:1 transformer plus a tap control that holds
+    `vreg` volts (on the 120 V base) within `band`. PT ratio defaults to the
+    monitored winding's line-to-neutral voltage over 120 V."""
+    ph = int(_num(r.get("phases"), 3))
+    kv = _num(r.get("kv"))
+    conn = _str(r.get("conn"), "wye")
+    if conn.startswith("d"):                       # delta: L-L monitored
+        ptr_default = kv * 1000 / 120 if kv > 0 else 1.0
+    else:                                          # wye: L-N monitored
+        ptr_default = (kv * 1000 / math.sqrt(3)) / 120 if kv > 0 else 1.0
+    return {
+        "name": _str(r.get("name")), "bus1": _str(r.get("bus1")),
+        "bus2": _str(r.get("bus2")), "phases": ph, "nodes": _nodes(r, ph),
+        "kv": kv, "kva": _num(r.get("kva"), 5000.0),
+        "vreg": _num(r.get("vreg"), 122.0), "band": _num(r.get("band"), 2.0),
+        "ptratio": _num(r.get("ptratio"), ptr_default),
+        "xhl": _num(r.get("xhl"), 0.01), "conn": conn,
+    }
+
+
 def _spec_from_tables(name: str, tables: dict) -> dict:
     """Build a feeder spec from format-independent tables: each of 'source',
     'lines', 'loads', 'transformers', 'buses', 'ratings' is a list of row-dicts
@@ -147,6 +168,7 @@ def _spec_from_tables(name: str, tables: dict) -> dict:
     lines = [_norm_line(r) for r in t("lines") if _str(r.get("name"))]
     loads = [_norm_load(r) for r in t("loads") if _str(r.get("name"))]
     transformers = [_norm_transformer(r) for r in t("transformers") if _str(r.get("name"))]
+    regulators = [_norm_regulator(r) for r in t("regulators") if _str(r.get("name"))]
 
     coords, bus_kv = {}, {}
     for r in t("buses"):
@@ -166,12 +188,12 @@ def _spec_from_tables(name: str, tables: dict) -> dict:
 
     name = "".join(c if c.isalnum() else "_" for c in name) or "imported"
     return {"name": name, "source": source, "lines": lines, "loads": loads,
-            "transformers": transformers, "coords": coords, "bus_kv": bus_kv,
-            "ratings": ratings}
+            "transformers": transformers, "regulators": regulators,
+            "coords": coords, "bus_kv": bus_kv, "ratings": ratings}
 
 
 # ---- format readers (each produces the same spec) ---------------------------
-_TABLES = ("source", "lines", "loads", "transformers", "buses", "ratings")
+_TABLES = ("source", "lines", "loads", "transformers", "regulators", "buses", "ratings")
 
 
 def read_excel_feeder(path: str) -> dict:
@@ -262,6 +284,9 @@ def _bus_base_kv(spec: dict) -> dict:
     for t in spec.get("transformers", []):
         hv, lv = t["hv_bus"].lower(), t["lv_bus"].lower()
         adj[hv].append((lv, t["kv_lv"])); adj[lv].append((hv, t["kv_hv"]))
+    for rg in spec.get("regulators", []):          # 1:1 — same kV both ends
+        b1, b2 = rg["bus1"].lower(), rg["bus2"].lower()
+        adj[b1].append((b2, None)); adj[b2].append((b1, None))
     src = spec["source"]["bus"].lower()
     base = dict(spec.get("bus_kv", {}))          # explicit overrides win
     base.setdefault(src, spec["source"]["kv"])
@@ -307,6 +332,14 @@ def spec_to_dss(spec: dict, dss_path: str) -> str:
               f"conns=({t['conn_hv']} {t['conn_lv']}) "
               f"kvs=({t['kv_hv']} {t['kv_lv']}) kvas=({t['kva']} {t['kva']})")
         cmds.append(c)
+
+    for rg in spec.get("regulators", []):
+        cmds.append(f"New Transformer.{rg['name']} phases={rg['phases']} windings=2 "
+                    f"xhl={rg['xhl']} buses=({rg['bus1']}.{rg['nodes']} "
+                    f"{rg['bus2']}.{rg['nodes']}) conns=({rg['conn']} {rg['conn']}) "
+                    f"kvs=({rg['kv']} {rg['kv']}) kvas=({rg['kva']} {rg['kva']})")
+        cmds.append(f"New RegControl.{rg['name']} transformer={rg['name']} winding=2 "
+                    f"vreg={rg['vreg']} band={rg['band']} ptratio={rg['ptratio']:.4f}")
 
     base_kv = _bus_base_kv(spec)
     for ld in spec["loads"]:
@@ -418,6 +451,12 @@ def write_excel_template(path: str) -> str:
     tx = wb.create_sheet("Transformers")
     tx.append(["name", "hv_bus", "lv_bus", "phases", "nodes", "kv_hv", "kv_lv",
                "kva", "xhl_pct", "loadloss_pct", "conn_hv", "conn_lv"])
+
+    # Regulators sheet: headers only. Add a row to insert a line voltage regulator
+    # (a 1:1 transformer with tap control holding `vreg` volts on the 120 V base).
+    rg = wb.create_sheet("Regulators")
+    rg.append(["name", "bus1", "bus2", "phases", "nodes", "kv", "kva",
+               "vreg", "band", "ptratio", "conn"])
 
     wb.save(path)
     return path

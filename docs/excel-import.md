@@ -57,6 +57,17 @@ give nameplate `z_pct` (%Z) and `xr_ratio` (X/R) and PySPA derives both. `kv_hv`
 `kv_lv` are line-to-line. The LV-side base kV **propagates automatically** to
 downstream buses and loads, so you don't restate it per load.
 
+### `Regulators` (optional)
+| name | bus1 | bus2 | [phases=3] | [nodes] | kv | [kva=5000] | [vreg=122] | [band=2] | [ptratio] | [conn=wye] |
+|------|------|------|-----------|---------|----|-----------|-----------|----------|-----------|-----------|
+
+A line voltage regulator inserted between `bus1` (input) and `bus2` (output):
+modelled as a 1:1 transformer with a tap control that holds `vreg` volts (on the
+120 V base, so 122 ≈ 1.017 pu) within `band` volts. `kv` is line-to-line (same
+both sides). `ptratio` defaults to the monitored winding's line-to-neutral voltage
+over 120 V, so normally you only set `vreg` and `band`. The tap moves during the
+solve to hold the set point (up to its ±16 step limit).
+
 ### `Buses` (optional)
 | name | [x] | [y] | [kv] |
 |------|-----|-----|------|
@@ -73,9 +84,9 @@ Conductor ratings from Excel…**, to give a `.dss` feeder real current ratings.
 
 ## Notes / current limits
 
-- Two-winding transformers are supported (HV source → substation transformer → LV
-  feeder); the LV base kV propagates to downstream loads. Three-winding
-  transformers, regulators/LTC taps and auto-transformers are follow-ups.
+- Two-winding transformers and line voltage regulators (with tap control) are
+  supported; LV base kV propagates to downstream loads. Three-winding
+  transformers and auto-transformers are follow-ups.
 - Line impedance is given directly as sequence values (`r1/x1/r0/x0`), which
   avoids OpenDSS linecode/units pitfalls.
 - The importer is validated to reproduce an equivalent hand-written OpenDSS model
