@@ -153,6 +153,19 @@ def _norm_regulator(r: dict) -> dict:
     }
 
 
+def _norm_der(r: dict) -> dict:
+    """A distributed-energy / PV inverter (rooftop solar etc.). control is one of
+    '', 'voltvar', 'voltwatt', 'vv_vw' (IEEE 1547-2018 smart-inverter modes)."""
+    ph = int(_num(r.get("phases"), 3))
+    ctrl = _str(r.get("control")).lower()
+    return {
+        "name": _str(r.get("name")), "bus": _str(r.get("bus")), "phases": ph,
+        "nodes": _nodes(r, ph), "kw": _num(r.get("kw")),
+        "pf": _num(r.get("pf"), 1.0), "kv": _num(r.get("kv"), 0.0),
+        "control": ctrl if ctrl in ("voltvar", "voltwatt", "vv_vw") else "",
+    }
+
+
 def _spec_from_tables(name: str, tables: dict) -> dict:
     """Build a feeder spec from format-independent tables: each of 'source',
     'lines', 'loads', 'transformers', 'buses', 'ratings' is a list of row-dicts
@@ -169,6 +182,7 @@ def _spec_from_tables(name: str, tables: dict) -> dict:
     loads = [_norm_load(r) for r in t("loads") if _str(r.get("name"))]
     transformers = [_norm_transformer(r) for r in t("transformers") if _str(r.get("name"))]
     regulators = [_norm_regulator(r) for r in t("regulators") if _str(r.get("name"))]
+    ders = [_norm_der(r) for r in t("der") if _str(r.get("name"))]
 
     coords, bus_kv = {}, {}
     for r in t("buses"):
@@ -188,12 +202,12 @@ def _spec_from_tables(name: str, tables: dict) -> dict:
 
     name = "".join(c if c.isalnum() else "_" for c in name) or "imported"
     return {"name": name, "source": source, "lines": lines, "loads": loads,
-            "transformers": transformers, "regulators": regulators,
+            "transformers": transformers, "regulators": regulators, "ders": ders,
             "coords": coords, "bus_kv": bus_kv, "ratings": ratings}
 
 
 # ---- format readers (each produces the same spec) ---------------------------
-_TABLES = ("source", "lines", "loads", "transformers", "regulators", "buses", "ratings")
+_TABLES = ("source", "lines", "loads", "transformers", "regulators", "der", "buses", "ratings")
 
 
 def read_excel_feeder(path: str) -> dict:
@@ -351,6 +365,33 @@ def spec_to_dss(spec: dict, dss_path: str) -> str:
                     f"phases={ld['phases']} conn={ld['conn']} kv={kv:.5f} "
                     f"kw={ld['kw']} kvar={ld['kvar']} model={ld['model']}")
 
+    for d in spec.get("ders", []):
+        kv = d["kv"]
+        if kv <= 0:
+            base = base_kv.get(d["bus"].lower(), src["kv"])
+            kv = base if d["phases"] >= 3 else base / math.sqrt(3)
+        ctrl, pf = d["control"], d["pf"]
+        kva = (d["kw"] / abs(pf) if (pf and abs(pf) < 1 and not ctrl) else d["kw"] * 1.2)
+        cmds.append(f"New PVSystem.{d['name']} bus1={d['bus']}.{d['nodes']} "
+                    f"phases={d['phases']} kv={kv:.5f} kVA={kva:.4f} Pmpp={d['kw']} "
+                    f"irradiance=1 pf={1.0 if ctrl else pf} %cutin=0 %cutout=0 "
+                    f"vminpu=0.8 vmaxpu=1.2")
+        if ctrl in ("voltvar", "vv_vw"):
+            cmds.append(f"New XYcurve.{d['name']}_vv npts=4 "
+                        "Xarray=(0.92,0.98,1.02,1.08) Yarray=(0.44,0,0,-0.44)")
+        if ctrl in ("voltwatt", "vv_vw"):
+            cmds.append(f"New XYcurve.{d['name']}_vw npts=2 Xarray=(1.06,1.10) Yarray=(1.0,0.2)")
+        if ctrl:
+            sel = ("combimode=VV_VW" if ctrl == "vv_vw"
+                   else f"mode={'VOLTVAR' if ctrl == 'voltvar' else 'VOLTWATT'}")
+            c = (f"New InvControl.{d['name']}_inv {sel} voltage_curvex_ref=rated "
+                 f"DERList=[PVSystem.{d['name']}]")
+            if ctrl in ("voltvar", "vv_vw"):
+                c += f" vvc_curve1={d['name']}_vv"
+            if ctrl in ("voltwatt", "vv_vw"):
+                c += f" voltwatt_curve={d['name']}_vw"
+            cmds.append(c)
+
     kvs = sorted({src["kv"], *base_kv.values()})
     cmds.append("Set voltagebases=[" + ",".join(f"{k}" for k in kvs) + "]")
     cmds.append("CalcVoltageBases")
@@ -457,6 +498,11 @@ def write_excel_template(path: str) -> str:
     rg = wb.create_sheet("Regulators")
     rg.append(["name", "bus1", "bus2", "phases", "nodes", "kv", "kva",
                "vreg", "band", "ptratio", "conn"])
+
+    # DER sheet: headers only. Add a row to place PV / distributed generation.
+    # control is blank (fixed pf) or voltvar / voltwatt / vv_vw (smart inverter).
+    de = wb.create_sheet("DER")
+    de.append(["name", "bus", "kw", "pf", "phases", "nodes", "control"])
 
     wb.save(path)
     return path
