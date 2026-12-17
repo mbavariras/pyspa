@@ -55,7 +55,11 @@ a purpose-built **PySide6** interface. See [Architecture](#architecture).
 - **Load allocation** — distribute a known feeder-head demand (e.g. the substation
   peak from SCADA) across the loads by weight, iterating so the solved head matches
   the target (head = loads + losses). Optional target power factor; revertable.
-- **Plots** — voltage-vs-distance and VUF-vs-distance profiles with limit bands.
+- **Plots** — voltage-vs-distance and VUF-vs-distance profiles with limit bands, a
+  **voltage heat-map** of the feeder (buses coloured on a continuous scale, lines
+  for context), and a **phasor diagram** showing the three-phase voltage phasors at
+  a selected bus (balanced ⇒ three equal arrows 120° apart; unbalance is visible at
+  a glance).
 - **Export** — CSV (voltages, flows, faults), a Markdown analysis report, and PNG
   plots.
 - **Import** — read a feeder from **Excel, JSON or CSV** — buses, lines, loads,
