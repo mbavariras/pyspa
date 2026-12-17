@@ -200,6 +200,7 @@ class MainWindow(QtWidgets.QMainWindow):
         act("QSTS daily time-series", lambda: self.run_qsts(), am)
         act("QSTS with profiles from CSV…", self.run_qsts_csv, am)
         act("Reliability indices (SAIFI/SAIDI)…", self.run_reliability, am)
+        act("Harmonic penetration (voltage THD)…", self.run_harmonics, am)
         act("About", self._about, hm)
 
     # ---- workflow -------------------------------------------------------
@@ -691,6 +692,41 @@ class MainWindow(QtWidgets.QMainWindow):
         self._show_scenario("\n".join(L))
         self._log(f"reliability: SAIFI={r['saifi']:.3f}, SAIDI={r['saidi']:.3f}, "
                   f"CAIDI={r['caidi']:.2f}h")
+
+    def run_harmonics(self):
+        if not self.solved:
+            self._log("! solve the power flow first"); return
+        tgt, ok = QtWidgets.QInputDialog.getItem(
+            self, "Harmonic penetration", "Inject nonlinear harmonics from:",
+            ["loads", "PV inverters", "loads + PV"], 0, False)
+        if not ok:
+            return
+        apply_to = {"loads": "loads", "PV inverters": "pv", "loads + PV": "both"}[tgt]
+        self._log("running harmonic penetration study …")
+        r = self.feeder.run_harmonics(apply_to=apply_to)
+        if not r.get("ok"):
+            self._log(f"! {r.get('note')}"); return
+        spec = "  ".join(f"h{h}:{r['mags'].get(h,0)*100:g}%" for h in r["orders"])
+        L = ["HARMONIC PENETRATION  (voltage THD, IEEE 519)", "=" * 56,
+             f"sources: {r['n_sources']} {r['apply_to']}   base: {r['base_freq']:.0f} Hz   "
+             f"limits: {r['thd_limit']:g}% THD / {r['ihd_limit']:g}% IHD",
+             f"injected current spectrum (% of fundamental): {spec}", "",
+             f">> worst bus {r['worst_bus']}: THD = {r['worst_thd']:.2f} %",
+             f">> buses over the {r['thd_limit']:g}% THD limit: {r['n_thd_exceed']}", "",
+             f"  {'bus':10}{'THD%':>7}{'dom':>6}   flags",
+             "  " + "-" * 40]
+        for row in r["rows"][:20]:
+            flag = ("THD>lim " if row["thd_exceeds"] else "") + \
+                   ("IHD>lim" if row["ihd_exceeds"] else "")
+            L.append(f"  {row['bus']:10}{row['thd']:>7.2f}{('h'+str(row['dominant'])):>6}   {flag}")
+        self._show_scenario("\n".join(L))
+        # draw the worst bus's spectrum
+        worst = next((row for row in r["rows"] if row["bus"] == r["worst_bus"]), None)
+        if worst and worst["ihd"]:
+            self.plot_canvas.harmonic_spectrum(worst["ihd"], worst["thd"],
+                                               worst["bus"], r["ihd_limit"])
+        self._log(f"harmonics: worst THD {r['worst_thd']:.2f}% at {r['worst_bus']}, "
+                  f"{r['n_thd_exceed']} bus(es) over limit")
 
     def _show_scenario(self, text):
         self.scenario_out.setPlainText(text)

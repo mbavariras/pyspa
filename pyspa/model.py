@@ -576,6 +576,113 @@ class Feeder:
                 "vmin_limit": vmin_limit, "vmax_limit": vmax_limit,
                 "has_pv": has_pv}
 
+    # ---- harmonic penetration (voltage THD) -----------------------------
+    # A representative aggregated nonlinear-load / inverter current spectrum,
+    # as a fraction of the fundamental current. Triplen (3rd, 9th) are small on
+    # a balanced three-phase feeder; the 5th and 7th dominate. Override freely.
+    DEFAULT_HARMONICS = {3: 0.02, 5: 0.06, 7: 0.05, 9: 0.01, 11: 0.035, 13: 0.03}
+
+    def _harmonic_sources(self, apply_to):
+        """Names of the PC elements that will carry the injection spectrum."""
+        els = []
+        if apply_to in ("loads", "both"):
+            i = dss.Loads.First()
+            while i:
+                els.append("Load." + dss.Loads.Name()); i = dss.Loads.Next()
+        if apply_to in ("pv", "both") and hasattr(dss, "PVsystems"):
+            i = dss.PVsystems.First()
+            while i:
+                els.append("PVSystem." + dss.PVsystems.Name()); i = dss.PVsystems.Next()
+        return els
+
+    def run_harmonics(self, orders=None, mags=None, apply_to="loads",
+                      thd_limit=5.0, ihd_limit=3.0):
+        """Harmonic penetration study -> per-bus voltage THD.
+
+        Each nonlinear source (the loads by default, or PV inverters, or both)
+        injects a harmonic current at each order h, as a fraction `mags[h]` of
+        its own fundamental current. The network is solved at each harmonic and
+        the resulting harmonic bus voltages give the voltage distortion:
+
+            THD_v(bus) = sqrt( Σ_{h>1} V_h^2 ) / V_1   (per phase, worst reported)
+            IHD_h(bus) = V_h / V_1                      (individual harmonic)
+
+        Limits follow IEEE 519 for systems <= 1 kV..69 kV (default 5 % THD, 3 %
+        per individual harmonic). Reports the worst bus, the dominant harmonic,
+        and every bus/limit exceedance. Harmonic current magnitudes are modelled
+        (not measured); feed metered spectra via `mags` for a specific study."""
+        import collections
+        orders = list(orders or sorted(self.DEFAULT_HARMONICS))
+        mags = dict(mags or {h: self.DEFAULT_HARMONICS.get(h, 0.0) for h in orders})
+        srcs = self._harmonic_sources(apply_to)
+        if not srcs:
+            return {"ok": False, "note": f"no harmonic sources ({apply_to}) in feeder"}
+
+        # fundamental voltages (complex) per node
+        dss.Text.Command("Set mode=snap"); dss.Solution.Solve()
+        nodes = list(dss.Circuit.AllNodeNames())
+        base_f = dss.Solution.Frequency()
+        v = dss.Circuit.AllBusVolts()
+        v1 = {nodes[i]: complex(v[2 * i], v[2 * i + 1]) for i in range(len(nodes))}
+
+        # attach a reusable spectrum to every source element
+        dss.Text.Command("New Spectrum.pyspa_h NumHarm=2 harmonic=[1 3] %mag=[100 0] angle=[0 0]")
+        for el in srcs:
+            dss.Text.Command(f"Edit {el} spectrum=pyspa_h")
+
+        vsq = collections.defaultdict(float)             # Σ V_h^2 per node
+        ihd = collections.defaultdict(dict)              # node -> {h: V_h/V_1}
+        solved = []
+        for h in orders:
+            m = mags.get(h, 0.0)
+            if m <= 0:
+                continue
+            dss.Text.Command(
+                f"Edit Spectrum.pyspa_h NumHarm=2 harmonic=[1 {h}] "
+                f"%mag=[100 {m * 100:g}] angle=[0 0]")
+            dss.Text.Command("Set mode=harmonics")
+            dss.Solution.Solve()
+            if round(dss.Solution.Frequency() / base_f) != h:
+                continue                                 # unexpected harmonic order
+            solved.append(h)
+            vh = dss.Circuit.AllBusVolts()
+            for i, nd in enumerate(nodes):
+                mag = abs(complex(vh[2 * i], vh[2 * i + 1]))
+                vsq[nd] += mag * mag
+                v1m = abs(v1[nd])
+                if v1m > 1e-6:
+                    ihd[nd][h] = mag / v1m
+
+        self._restore_base()                             # wipes spectra + mode
+
+        # aggregate to the worst phase per bus
+        bus_thd, bus_ihd = {}, {}
+        for nd in nodes:
+            bus = nd.split(".")[0]
+            v1m = abs(v1[nd])
+            if v1m < 1e-6:
+                continue
+            thd = (vsq[nd] ** 0.5) / v1m * 100.0
+            if thd >= bus_thd.get(bus, -1.0):
+                bus_thd[bus] = thd
+                bus_ihd[bus] = {h: ihd[nd].get(h, 0.0) * 100.0 for h in solved}
+
+        rows = [{"bus": b, "thd": bus_thd[b],
+                 "dominant": (max(bus_ihd[b], key=bus_ihd[b].get) if bus_ihd[b] else None),
+                 "ihd": bus_ihd[b],
+                 "thd_exceeds": bus_thd[b] > thd_limit,
+                 "ihd_exceeds": any(x > ihd_limit for x in bus_ihd[b].values())}
+                for b in bus_thd]
+        rows.sort(key=lambda r: -r["thd"])
+        worst = rows[0] if rows else None
+        return {"ok": True, "orders": solved, "mags": mags, "apply_to": apply_to,
+                "n_sources": len(srcs), "base_freq": base_f,
+                "thd_limit": thd_limit, "ihd_limit": ihd_limit,
+                "worst_bus": worst["bus"] if worst else None,
+                "worst_thd": worst["thd"] if worst else 0.0,
+                "n_thd_exceed": sum(1 for r in rows if r["thd_exceeds"]),
+                "rows": rows}
+
     def hosting_capacity(self, bus, pf=1.0, vmax_limit=1.05, vmin_limit=0.95,
                          step_kw=None, max_kw=None):
         """Sweep PV capacity at `bus` and find how much the feeder can host before
