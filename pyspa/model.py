@@ -278,6 +278,90 @@ class Feeder:
             i = dss.Lines.Next()
         return worst * 100.0
 
+    def _vmax_bus(self):
+        """(max voltage p.u., bus) over all buses."""
+        best_v, best_b = 0.0, None
+        for n, v in zip(dss.Circuit.AllNodeNames(), dss.Circuit.AllBusMagPu()):
+            if v > best_v:
+                best_v, best_b = v, n.split(".")[0].lower()
+        return best_v, best_b
+
+    def hosting_capacity(self, bus, pf=1.0, vmax_limit=1.05, vmin_limit=0.95,
+                         step_kw=None, max_kw=None):
+        """Sweep PV capacity at `bus` and find how much the feeder can host before
+        a limit binds. Reports, per step, the feeder-wide maximum voltage, the head
+        power (negative = export), and the worst line loading. The hosting capacity
+        is the PV level at which the first hard limit — overvoltage (any bus above
+        `vmax_limit`) or thermal (a rated line above 100 %) — is reached; reverse
+        power flow is reported as an informational threshold.
+
+        Any applied edits/proposals are respected. The temporary PV is removed and
+        the base case restored afterwards."""
+        if dss.Circuit.SetActiveBus(bus) < 0:
+            return {"ok": False, "note": f"bus not found: {bus}"}
+        kv = self._bus_kv_ll(bus)
+        base_head = self._head_kw()
+        if max_kw is None:
+            max_kw = max(5000.0, 4 * abs(base_head))
+        if step_kw is None:
+            step_kw = max_kw / 40.0
+        base_vmax, base_vmax_bus = self._vmax_bus()
+        base_exceeds = base_vmax > vmax_limit
+        base_loading = self._max_line_loading()
+        # thermal is only a meaningful limit if the base case is within ratings
+        # (IEEE-13's default 400 A ratings are already > 100 %, so a thermal
+        # "limit" at 0 kW would be spurious — guard against that)
+        rated_lines = any(self._line_rated())
+        thermal_meaningful = rated_lines and base_loading <= 100.0
+
+        dss.Text.Command(f"New PVSystem._hc bus1={bus} phases=3 kv={kv:.4f} "
+                         f"kVA=1 Pmpp=0.001 irradiance=1 pf={pf} "
+                         f"%cutin=0 %cutout=0 vminpu=0.8 vmaxpu=1.2")
+        rows, hc_ov, reverse_at, thermal_at = [], (0.0 if base_exceeds else None), None, None
+        k = 0.0
+        while k <= max_kw + 1e-6:
+            kva = (k / abs(pf) if (pf and abs(pf) < 1) else k * 1.1) or 1.0
+            dss.Text.Command(f"Edit PVSystem._hc Pmpp={max(k, 0.001)} kVA={max(kva, 1.0)}")
+            dss.Solution.Solve()
+            conv = dss.Solution.Converged()
+            vmax, vmax_bus = self._vmax_bus()
+            head = self._head_kw()
+            loading = self._max_line_loading()
+            rows.append({"kw": k, "vmax": vmax, "vmax_bus": vmax_bus, "head_kw": head,
+                         "max_loading": loading, "converged": conv})
+            if hc_ov is None and vmax > vmax_limit:
+                hc_ov = k
+            if reverse_at is None and head < 0:
+                reverse_at = k
+            if thermal_at is None and thermal_meaningful and loading > 100.0:
+                thermal_at = k
+            k += step_kw
+
+        self._restore_base()
+
+        hard = [x for x in (hc_ov, thermal_at) if x is not None]
+        capacity = min(hard) if hard else None
+        if capacity is None:
+            binding = "none in range"
+        elif capacity == hc_ov and (thermal_at is None or hc_ov <= thermal_at):
+            binding = "base already over voltage limit" if base_exceeds else "overvoltage"
+        else:
+            binding = "thermal (line overload)"
+        return {"ok": True, "bus": bus, "pf": pf, "rows": rows,
+                "vmax_limit": vmax_limit, "base_vmax": base_vmax,
+                "base_vmax_bus": base_vmax_bus, "base_exceeds_limit": base_exceeds,
+                "base_loading": base_loading, "thermal_meaningful": thermal_meaningful,
+                "capacity_kw": capacity, "binding": binding,
+                "overvoltage_kw": hc_ov, "reverse_flow_kw": reverse_at,
+                "thermal_kw": thermal_at, "rated_lines": rated_lines,
+                "max_kw": max_kw}
+
+    def _line_rated(self):
+        i = dss.Lines.First()
+        while i:
+            yield dss.Lines.NormAmps() > 0
+            i = dss.Lines.Next()
+
     def n_minus_1(self, vmin_limit=0.95, island_limit=0.5):
         """Disable each line in turn and record the consequences: buses lost
         (islanded), buses undervoltage, worst line loading, and losses. Ranked by

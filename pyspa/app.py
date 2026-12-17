@@ -196,6 +196,7 @@ class MainWindow(QtWidgets.QMainWindow):
         act("N-1 contingency", self.run_n1, am)
         act("Topology check", self.run_topology_check, am)
         act("Allocate loads to feeder head…", self.run_allocate, am)
+        act("DER hosting capacity…", self.run_hosting_capacity, am)
         act("About", self._about, hm)
 
     # ---- workflow -------------------------------------------------------
@@ -505,6 +506,59 @@ class MainWindow(QtWidgets.QMainWindow):
             L.append(f"  … and {len(rows) - 20} more")
         self._show_scenario("\n".join(L))
         self._log(f"allocated {r['n_loads']} loads → head {r['final_head_kw']:.0f} kW")
+
+    def run_hosting_capacity(self):
+        if not self.solved:
+            self._log("! solve the power flow first"); return
+        buses = sorted(b for b, d in self.feeder.buses().items() if len(d["phases"]) >= 3)
+        if not buses:
+            self._log("! no three-phase bus for DER"); return
+        bus = self.fault_bus.currentText()
+        if bus not in buses:
+            bus, ok = QtWidgets.QInputDialog.getItem(
+                self, "DER hosting capacity", "Connect PV at bus:", buses, 0, False)
+            if not ok:
+                return
+        vmax, ok = QtWidgets.QInputDialog.getDouble(
+            self, "DER hosting capacity", "Upper voltage limit (p.u.):",
+            value=1.05, min=1.0, max=1.2, decimals=3)
+        if not ok:
+            return
+        self._log(f"sweeping DER hosting capacity at {bus} …")
+        r = self.feeder.hosting_capacity(bus, vmax_limit=vmax)
+        if not r.get("ok"):
+            self._log(f"! {r.get('note')}"); return
+        self._refresh_results()
+        cap = r["capacity_kw"]
+        L = ["DER HOSTING CAPACITY", "=" * 46,
+             f"PV connected at bus       : {r['bus']}  (pf {r['pf']})",
+             f"upper voltage limit       : {r['vmax_limit']:.3f} pu "
+             f"(base Vmax {r['base_vmax']:.4f} @ {r['base_vmax_bus']}"
+             + (" — already over limit" if r["base_exceeds_limit"] else "") + ")", ""]
+        if cap is not None:
+            L.append(f">> Hosting capacity: {cap:.0f} kW  (binding: {r['binding']})")
+        else:
+            L.append(f">> No overvoltage/thermal limit within {r['max_kw']:.0f} kW "
+                     f"(binding: {r['binding']})")
+        L += [f"   overvoltage reached at : "
+              + (f"{r['overvoltage_kw']:.0f} kW" if r['overvoltage_kw'] is not None else "not in range"),
+              f"   reverse power flow at  : "
+              + (f"{r['reverse_flow_kw']:.0f} kW (feeder exports)" if r['reverse_flow_kw'] is not None else "not in range"),
+              f"   thermal overload at    : "
+              + (f"{r['thermal_kw']:.0f} kW" if r['thermal_kw'] is not None
+                 else ("not in range" if r["thermal_meaningful"]
+                       else f"n/a (base loading {r['base_loading']:.0f}% — ratings default/exceeded)")),
+              "", "sweep (PV kW → feeder Vmax, head kW):"]
+        rows = r["rows"]
+        for row in rows[::max(1, len(rows) // 15)]:
+            flag = "  <-- over Vlimit" if row["vmax"] > r["vmax_limit"] else (
+                "  <-- exports" if row["head_kw"] < 0 else "")
+            L.append(f"  {row['kw']:7.0f}   Vmax {row['vmax']:.4f}@{row['vmax_bus']:<6} "
+                     f"head {row['head_kw']:7.0f}{flag}")
+        self._show_scenario("\n".join(L))
+        self._log(f"hosting capacity @ {bus}: "
+                  + (f"{cap:.0f} kW ({r['binding']})" if cap is not None
+                     else f"none within {r['max_kw']:.0f} kW"))
 
     def _show_scenario(self, text):
         self.scenario_out.setPlainText(text)

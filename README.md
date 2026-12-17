@@ -57,6 +57,10 @@ a purpose-built **PySide6** interface. See [Architecture](#architecture).
 - **Load allocation** — distribute a known feeder-head demand (e.g. the substation
   peak from SCADA) across the loads by weight, iterating so the solved head matches
   the target (head = loads + losses). Optional target power factor; revertable.
+- **DER hosting capacity** — sweep PV at a bus and find how much the feeder can host
+  before a limit binds (overvoltage or thermal), reporting where reverse power flow
+  begins. Honest about confounders: a regulator that holds voltage, or default line
+  ratings already over 100 %, are flagged rather than reported as a false limit.
 - **Plots** — voltage-vs-distance and VUF-vs-distance profiles with limit bands, a
   **voltage heat-map** of the feeder (buses coloured on a continuous scale, lines
   for context), and a **phasor diagram** showing the three-phase voltage phasors at
@@ -72,7 +76,7 @@ a purpose-built **PySide6** interface. See [Architecture](#architecture).
 
 ## Validated
 
-PySPA ships with a **pytest validation harness** (67 tests) that checks the
+PySPA ships with a **pytest validation harness** (71 tests) that checks the
 physics, not just that the code runs:
 
 - Phase-domain fault formulas (3φ/SLG/LL/DLG) agree with OpenDSS explicit faults to
@@ -86,7 +90,7 @@ physics, not just that the code runs:
 
 ```bash
 cd pyspa_validation
-python -m pytest        # 67 passing
+python -m pytest        # 71 passing
 ```
 
 ## Install & run
@@ -146,8 +150,8 @@ The MVP (Phases 0–2 of the PRD) plus several planning features are complete:
 power flow, schematic, all fault types, editing, proposals, scenarios, voltage
 angle, %VUF, plotting, export, and IEEE-13/34/123 validation.
 
-Planned next: inverter Volt-VAR / Volt-Watt control and DER hosting-capacity
-sweeps (snapshot PV is in), and line-geometry parameter calculation.
+Planned next: inverter Volt-VAR / Volt-Watt control, a DER sheet in the
+importer, and line-geometry parameter calculation.
 
 ## Contributing
 
