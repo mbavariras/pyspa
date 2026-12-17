@@ -753,6 +753,132 @@ class Feeder:
                 "thermal_kw": thermal_at, "rated_lines": rated_lines,
                 "max_kw": max_kw}
 
+    # ---- protection coordination (inverse-time curves) ------------------
+    # Standard overcurrent curves. IEC 60255:  t = TDS * k / (M^a - 1).
+    # IEEE C37.112:               t = TDS * (A / (M^p - 1) + B).  M = I / pickup.
+    _CURVES = {
+        "IEC-SI":  ("iec", 0.14, 0.02),          # standard inverse
+        "IEC-VI":  ("iec", 13.5, 1.0),           # very inverse
+        "IEC-EI":  ("iec", 80.0, 2.0),           # extremely inverse
+        "IEC-LTI": ("iec", 120.0, 1.0),          # long-time inverse
+        "IEEE-MI": ("ieee", 0.0515, 0.02, 0.1140),   # moderately inverse
+        "IEEE-VI": ("ieee", 19.61, 2.0, 0.491),      # very inverse
+        "IEEE-EI": ("ieee", 28.2, 2.0, 0.1217),      # extremely inverse
+        "DT":      ("dt",),                       # definite time (t = TDS seconds)
+    }
+
+    @classmethod
+    def relay_operating_time(cls, curve, current_a, pickup_a, tds):
+        """Operating time (s) of an overcurrent device at `current_a`. Returns
+        math.inf when the current is at or below pickup (the device never trips).
+        `curve` is a key of _CURVES; `tds` is the time dial / time multiplier (for
+        a definite-time element it is the fixed delay in seconds)."""
+        import math
+        spec = cls._CURVES.get(curve.upper() if isinstance(curve, str) else curve)
+        if spec is None:
+            raise ValueError(f"unknown curve '{curve}'")
+        if pickup_a <= 0:
+            raise ValueError("pickup must be positive")
+        m = current_a / pickup_a
+        if spec[0] == "dt":
+            return float(tds) if m > 1.0 else math.inf
+        if m <= 1.0:
+            return math.inf
+        if spec[0] == "iec":
+            _, k, a = spec
+            return tds * k / (m ** a - 1.0)
+        _, A, p, B = spec                               # ieee
+        return tds * (A / (m ** p - 1.0) + B)
+
+    def _path_from_source(self, target):
+        """Ordered list of buses on the (radial) path source -> target, or None."""
+        import collections
+        adj = collections.defaultdict(set)
+        i = dss.Lines.First()
+        while i:
+            nm = dss.Lines.Name(); dss.Circuit.SetActiveElement("Line." + nm)
+            if dss.CktElement.Enabled():
+                b1 = dss.Lines.Bus1().split(".")[0].lower()
+                b2 = dss.Lines.Bus2().split(".")[0].lower()
+                adj[b1].add(b2); adj[b2].add(b1)
+            i = dss.Lines.Next()
+        i = dss.Transformers.First()
+        while i:
+            dss.Circuit.SetActiveElement("Transformer." + dss.Transformers.Name())
+            if dss.CktElement.Enabled():
+                bs = [b.split(".")[0].lower() for b in dss.CktElement.BusNames()]
+                for k in range(len(bs) - 1):
+                    adj[bs[k]].add(bs[k + 1]); adj[bs[k + 1]].add(bs[k])
+            i = dss.Transformers.Next()
+        src = self._source_bus(); target = target.lower()
+        parent = {src: None}; q = collections.deque([src])
+        while q:
+            u = q.popleft()
+            if u == target:
+                break
+            for v in adj[u]:
+                if v not in parent:
+                    parent[v] = u; q.append(v)
+        if target not in parent:
+            return None
+        path = []; u = target
+        while u is not None:
+            path.append(u); u = parent[u]
+        return path[::-1]
+
+    def protection_coordination(self, devices, fault_current_a, fault_bus,
+                                cti=0.30):
+        """Check overcurrent coordination for a fault at `fault_bus`.
+
+        `devices` is a list of dicts: {name, bus, curve, pickup (A), tds,
+        [interrupting_ka]}. On a radial feeder the whole fault current flows from
+        the source through every device upstream of the fault, so each in-path
+        device operates on `fault_current_a`. Devices are ordered source->fault;
+        each consecutive pair must keep a coordination time interval (CTI): the
+        upstream device should trip at least `cti` seconds later than the one
+        below it, so the nearest device clears first and the fault is not escalated.
+
+        Reports each in-path device's operating time, the pairwise margins (and
+        whether they meet the CTI), the primary (fastest) device, and any device
+        whose interrupting rating is below the fault current (a duty failure)."""
+        path = self._path_from_source(fault_bus)
+        if path is None:
+            return {"ok": False, "note": f"{fault_bus} not reachable from source"}
+        order = {b: i for i, b in enumerate(path)}
+
+        inpath = []
+        for d in devices:
+            b = str(d["bus"]).lower()
+            if b in order:
+                t = self.relay_operating_time(d["curve"], fault_current_a,
+                                              d["pickup"], d["tds"])
+                inpath.append({"name": d.get("name", d["curve"]), "bus": b,
+                               "curve": d["curve"], "pickup": d["pickup"],
+                               "tds": d["tds"], "order": order[b], "time": t,
+                               "interrupting_ka": d.get("interrupting_ka")})
+        inpath.sort(key=lambda r: r["order"])          # source -> fault
+
+        pairs = []
+        for up, dn in zip(inpath, inpath[1:]):         # up is nearer the source
+            margin = up["time"] - dn["time"]
+            pairs.append({"upstream": up["name"], "downstream": dn["name"],
+                          "t_up": up["time"], "t_dn": dn["time"], "margin": margin,
+                          "coordinated": margin >= cti})
+
+        fkA = fault_current_a / 1000.0
+        duty = [r["name"] for r in inpath
+                if r["interrupting_ka"] is not None and fkA > r["interrupting_ka"]]
+        operated = [r for r in inpath if r["time"] != float("inf")]
+        primary = min(operated, key=lambda r: r["time"]) if operated else None
+        return {"ok": True, "fault_bus": fault_bus.lower(),
+                "fault_current_a": fault_current_a, "fault_current_ka": fkA,
+                "cti": cti, "n_devices": len(inpath), "devices": inpath,
+                "pairs": pairs,
+                "primary": primary["name"] if primary else None,
+                "miscoordinations": [p for p in pairs if not p["coordinated"]],
+                "n_miscoordinated": sum(1 for p in pairs if not p["coordinated"]),
+                "underrated_devices": duty}
+
     def _line_rated(self):
         i = dss.Lines.First()
         while i:

@@ -76,6 +76,14 @@ a purpose-built **PySide6** interface. See [Architecture](#architecture).
   horizon — sub-hourly, multi-day), so controls act over time; reports the head
   profile, energy, voltage range, violation hours and **regulator/capacitor
   operation counts** (asset wear), and plots the duck curve.
+- **Protection coordination** — overcurrent coordination on the fault engine:
+  model relays/reclosers with standard inverse-time curves (**IEC 60255**
+  SI/VI/EI/LTI and **IEEE C37.112** MI/VI/EI, plus definite-time), take the
+  fault current each device sees from the validated IEC 60909 study, and check
+  that series devices keep the **coordination time interval** (CTI) so the nearest
+  device clears first. Reports each device's operating time, the pairwise margins,
+  the primary device, any miscoordination, and any device whose interrupting
+  rating is below the available fault current.
 - **Harmonic penetration** — a **voltage-THD** study (IEEE 519): each nonlinear
   source (loads, PV inverters, or both) injects a harmonic current spectrum as a
   fraction of its fundamental, the network is solved at each harmonic, and the
@@ -99,7 +107,7 @@ a purpose-built **PySide6** interface. See [Architecture](#architecture).
 
 ## Validated
 
-PySPA ships with a **pytest validation harness** (96 tests) that checks the
+PySPA ships with a **pytest validation harness** (102 tests) that checks the
 physics, not just that the code runs:
 
 - Phase-domain fault formulas (3φ/SLG/LL/DLG) agree with OpenDSS explicit faults to
@@ -113,7 +121,7 @@ physics, not just that the code runs:
 
 ```bash
 cd pyspa_validation
-python -m pytest        # 96 passing
+python -m pytest        # 102 passing
 ```
 
 ## Install & run
