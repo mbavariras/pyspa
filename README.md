@@ -52,6 +52,9 @@ a purpose-built **PySide6** interface. See [Architecture](#architecture).
   duplicate element IDs) and distinguishes them from operational switch-islanding;
   also reports loops, shared/missing bus coordinates. Healthy IEEE feeders report
   clean.
+- **Load allocation** — distribute a known feeder-head demand (e.g. the substation
+  peak from SCADA) across the loads by weight, iterating so the solved head matches
+  the target (head = loads + losses). Optional target power factor; revertable.
 - **Plots** — voltage-vs-distance and VUF-vs-distance profiles with limit bands.
 - **Export** — CSV (voltages, flows, faults), a Markdown analysis report, and PNG
   plots.
@@ -63,7 +66,7 @@ a purpose-built **PySide6** interface. See [Architecture](#architecture).
 
 ## Validated
 
-PySPA ships with a **pytest validation harness** (59 tests) that checks the
+PySPA ships with a **pytest validation harness** (63 tests) that checks the
 physics, not just that the code runs:
 
 - Phase-domain fault formulas (3φ/SLG/LL/DLG) agree with OpenDSS explicit faults to
@@ -77,7 +80,7 @@ physics, not just that the code runs:
 
 ```bash
 cd pyspa_validation
-python -m pytest        # 59 passing
+python -m pytest        # 63 passing
 ```
 
 ## Install & run

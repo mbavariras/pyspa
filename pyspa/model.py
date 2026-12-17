@@ -5,6 +5,7 @@ natively phase-explicit). This thin wrapper exposes the feeder to the rest of
 the application without inventing a second, lossy data model.
 """
 from __future__ import annotations
+import math
 import opendssdirect as dss
 
 
@@ -379,6 +380,77 @@ class Feeder:
         }
         findings["clean"] = (not disconnected and not dups)
         return findings
+
+    # ---- load allocation (FR-2.15) --------------------------------------
+    def _read_loads(self) -> dict:
+        out = {}
+        i = dss.Loads.First()
+        while i:
+            out[dss.Loads.Name()] = (dss.Loads.kW(), dss.Loads.kvar())
+            i = dss.Loads.Next()
+        return out
+
+    def _head_kw(self) -> float:
+        return -dss.Circuit.TotalPower()[0]       # source injection, kW into circuit
+
+    def allocate_loads(self, target_head_kw, pf=None, weights=None,
+                       tol_pct=0.25, max_iter=30):
+        """Distribute a known feeder-head demand across the loads, in proportion to
+        a weight (default each load's present kW), iterating so the solved feeder
+        **head** real power matches `target_head_kw` — the head is what a substation
+        meter reads, and it equals the loads plus network losses, so a one-shot
+        split would miss by the losses.
+
+        pf: if given, every load is set to this power factor; otherwise each load
+        keeps its own. Returns a summary dict (iterations, final head, per-load kW).
+        The result is recorded as edits, so it persists through scenarios and is
+        undone by revert."""
+        base = self._read_loads()
+        if not base:
+            return {"ok": False, "note": "feeder has no loads to allocate"}
+        if target_head_kw <= 0:
+            return {"ok": False, "note": "target head kW must be positive"}
+        if weights is None:
+            w = {n: kw for n, (kw, _) in base.items()}
+        else:
+            w = {n: float(weights.get(n, 0.0)) for n in base}
+        wsum = sum(w.values())
+        if wsum <= 0:
+            return {"ok": False, "note": "allocation weights sum to zero"}
+        frac = {n: w[n] / wsum for n in base}
+
+        connected = target_head_kw               # first guess; refined via losses
+        head = converged = None
+        for it in range(1, max_iter + 1):
+            for n, (kw0, kvar0) in base.items():
+                kw = connected * frac[n]
+                if pf is not None and pf > 0:
+                    kvar = kw * math.tan(math.acos(min(1.0, pf)))
+                else:
+                    kvar = kvar0 * (kw / kw0) if kw0 else 0.0
+                dss.Loads.Name(n); dss.Loads.kW(kw); dss.Loads.kvar(kvar)
+            dss.Solution.Solve()
+            head = self._head_kw()
+            if abs(head - target_head_kw) / target_head_kw * 100 < tol_pct:
+                converged = it
+                break
+            connected = target_head_kw - (head - connected)   # head = connected+losses
+
+        # record the final load values as edits (persist + revertable)
+        final = {}
+        for n, (kw0, kvar0) in base.items():
+            kw = connected * frac[n]
+            kvar = (kw * math.tan(math.acos(min(1.0, pf))) if (pf and pf > 0)
+                    else (kvar0 * (kw / kw0) if kw0 else 0.0))
+            self.edit(f"Load.{n} kW={kw:.4f} kvar={kvar:.4f}")
+            final[n] = kw
+        dss.Solution.Solve()
+        self.converged = dss.Solution.Converged()
+        return {"ok": True, "iterations": converged or max_iter,
+                "converged": converged is not None,
+                "target_head_kw": target_head_kw, "final_head_kw": self._head_kw(),
+                "n_loads": len(base), "total_connected_kw": sum(final.values()),
+                "per_load_kw": final}
 
     # ---- queries ---------------------------------------------------------
     def snapshot(self) -> dict:
