@@ -55,15 +55,15 @@ a purpose-built **PySide6** interface. See [Architecture](#architecture).
 - **Plots** — voltage-vs-distance and VUF-vs-distance profiles with limit bands.
 - **Export** — CSV (voltages, flows, faults), a Markdown analysis report, and PNG
   plots.
-- **Import** — read a feeder from **Excel, JSON or CSV** — buses, lines, loads and
-  **two-winding transformers** (all three share one schema and transpile to
+- **Import** — read a feeder from **Excel, JSON or CSV** — buses, lines, loads,
+  **two-winding transformers and voltage regulators** (all three share one schema and transpile to
   OpenDSS, so all analysis works and a reusable `.dss` is written), and overlay conductor
   **ratings** from Excel onto an existing feeder. See
   [docs/excel-import.md](docs/excel-import.md).
 
 ## Validated
 
-PySPA ships with a **pytest validation harness** (58 tests) that checks the
+PySPA ships with a **pytest validation harness** (59 tests) that checks the
 physics, not just that the code runs:
 
 - Phase-domain fault formulas (3φ/SLG/LL/DLG) agree with OpenDSS explicit faults to
@@ -77,7 +77,7 @@ physics, not just that the code runs:
 
 ```bash
 cd pyspa_validation
-python -m pytest        # 58 passing
+python -m pytest        # 59 passing
 ```
 
 ## Install & run
@@ -137,7 +137,7 @@ The MVP (Phases 0–2 of the PRD) plus several planning features are complete:
 power flow, schematic, all fault types, editing, proposals, scenarios, voltage
 angle, %VUF, plotting, export, and IEEE-13/34/123 validation.
 
-Planned next: phasor/heat-map plots, and the later-phase modelling work (DER/inverters, load allocation, line-geometry
+Planned next: phasor/heat-map plots and the later-phase modelling work (DER/inverters, load allocation, line-geometry
 parameter calculation).
 
 ## Contributing

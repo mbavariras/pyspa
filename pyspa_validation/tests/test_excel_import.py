@@ -210,3 +210,49 @@ def test_read_feeder_dispatch_and_bad_type():
     assert io.read_feeder(xl)["source"]["kv"] == 11.0     # dispatches by extension
     with pytest.raises(ValueError):
         io.read_feeder(os.path.join(d, "feeder.dwg"))     # unsupported type
+
+
+def test_regulator_boosts_and_matches_handwritten():
+    """A line voltage regulator must boost a sagging downstream voltage (tap moves)
+    and reproduce the identical hand-written OpenDSS transformer+RegControl."""
+    io = _io()
+    import openpyxl
+    d = tempfile.mkdtemp()
+
+    def build(with_reg):
+        xl = os.path.join(d, f"r{int(with_reg)}.xlsx"); wb = openpyxl.Workbook()
+        s = wb.active; s.title = "Source"; s.append(["bus", "kv", "mvasc3", "mvasc1"]); s.append(["src", 11, 300, 200])
+        L = wb.create_sheet("Lines"); L.append(["name", "bus1", "bus2", "length", "units", "r1", "x1", "r0", "x0"])
+        L.append(["feed", "src", "reg_in", 8, "km", 0.3, 0.35, 0.5, 0.5])
+        L.append(["tail", "reg_out", "load_bus", 0.5, "km", 0.3, 0.35, 0.5, 0.5])
+        if with_reg:
+            R = wb.create_sheet("Regulators"); R.append(["name", "bus1", "bus2", "kv", "vreg", "band"])
+            R.append(["reg", "reg_in", "reg_out", 11, 125, 2])
+        else:
+            L.append(["jump", "reg_in", "reg_out", 0.001, "km", 0.001, 0.001, 0.001, 0.001])
+        Ld = wb.create_sheet("Loads"); Ld.append(["name", "bus", "kw", "kvar"]); Ld.append(["ld", "load_bus", 1500, 600])
+        wb.save(xl); return xl
+
+    f0 = io.import_feeder(build(False)); f0.solve()
+    v0 = min(min(p.values()) for p in f0.bus_voltages_pu().values())
+    f1 = io.import_feeder(build(True)); f1.solve()
+    imp = f1.bus_voltages_pu()
+    v_regout = min(imp["reg_out"].values())
+    assert v_regout > v0 + 0.02, f"regulator should boost: {v0:.4f} -> {v_regout:.4f}"
+    assert f1.regulator_taps().get("reg", 0) != 0, "regulator tap should have moved"
+
+    ptr = (11 * 1000 / 3 ** 0.5) / 120
+    for c in ["Clear", "New Circuit.ref bus1=src basekv=11 pu=1.0 phases=3 mvasc3=300 mvasc1=200 x1r1=4 x0r0=3",
+              "New Line.feed bus1=src.1.2.3 bus2=reg_in.1.2.3 phases=3 r1=0.3 x1=0.35 r0=0.5 x0=0.5 c1=0 c0=0 length=8 units=km",
+              "New Transformer.reg phases=3 windings=2 xhl=0.01 buses=(reg_in.1.2.3 reg_out.1.2.3) conns=(wye wye) kvs=(11 11) kvas=(5000 5000)",
+              f"New RegControl.reg transformer=reg winding=2 vreg=125 band=2 ptratio={ptr:.4f}",
+              "New Line.tail bus1=reg_out.1.2.3 bus2=load_bus.1.2.3 phases=3 r1=0.3 x1=0.35 r0=0.5 x0=0.5 c1=0 c0=0 length=0.5 units=km",
+              "New Load.ld bus1=load_bus.1.2.3 phases=3 conn=wye kv=11 kw=1500 kvar=600 model=1",
+              "Set voltagebases=[11]", "CalcVoltageBases", "Set ControlMode=Static"]:
+        dss.Text.Command(c)
+    dss.Solution.Solve()
+    ref = {}
+    for n, v in zip(dss.Circuit.AllNodeNames(), dss.Circuit.AllBusMagPu()):
+        b, ph = n.split("."); ref.setdefault(b.lower(), {})[int(ph)] = v
+    worst = max(abs(imp[b][p] - ref[b][p]) for b in ref for p in ref[b] if b in imp)
+    assert worst < 1e-6, f"regulator import != hand-written: {worst:.2e} pu"
