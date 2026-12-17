@@ -201,6 +201,7 @@ class MainWindow(QtWidgets.QMainWindow):
         act("QSTS with profiles from CSV…", self.run_qsts_csv, am)
         act("Reliability indices (SAIFI/SAIDI)…", self.run_reliability, am)
         act("Harmonic penetration (voltage THD)…", self.run_harmonics, am)
+        act("Protection coordination…", self.run_protection, am)
         act("About", self._about, hm)
 
     # ---- workflow -------------------------------------------------------
@@ -692,6 +693,80 @@ class MainWindow(QtWidgets.QMainWindow):
         self._show_scenario("\n".join(L))
         self._log(f"reliability: SAIFI={r['saifi']:.3f}, SAIDI={r['saidi']:.3f}, "
                   f"CAIDI={r['caidi']:.2f}h")
+
+    def run_protection(self):
+        if not self.solved:
+            self._log("! solve the power flow first"); return
+        bus = self.fault_bus.currentText()
+        if not bus:
+            self._log("! pick a fault bus in the Fault Study tab"); return
+        example = ("# name, bus, curve, pickup(A), TDS[, interrupt(kA)]\n"
+                   "# curves: IEC-SI IEC-VI IEC-EI IEC-LTI IEEE-MI IEEE-VI IEEE-EI DT\n"
+                   "sub-relay, 650, IEC-VI, 400, 0.40, 12\n"
+                   "recloser, 671, IEC-VI, 200, 0.10, 8")
+        text, ok = QtWidgets.QInputDialog.getMultiLineText(
+            self, "Protection coordination",
+            f"Devices (one per line) — fault at bus {bus}:", example)
+        if not ok:
+            return
+        devices = []
+        for ln in text.splitlines():
+            ln = ln.strip()
+            if not ln or ln.startswith("#"):
+                continue
+            parts = [p.strip() for p in ln.split(",")]
+            if len(parts) < 5:
+                self._log(f"! skipped malformed device line: {ln}"); continue
+            try:
+                d = {"name": parts[0], "bus": parts[1], "curve": parts[2],
+                     "pickup": float(parts[3]), "tds": float(parts[4])}
+                if len(parts) >= 6 and parts[5]:
+                    d["interrupting_ka"] = float(parts[5])
+                devices.append(d)
+            except ValueError:
+                self._log(f"! skipped malformed device line: {ln}")
+        if not devices:
+            self._log("! no valid devices given"); return
+        self._log(f"computing fault current at {bus} …")
+        saved = list(self.feeder.edits)
+        fr = faults.fault_study(bus, master_path=self.path, edits=saved)
+        self.feeder.load(self.path); self.feeder.edits = saved
+        self.feeder.reapply_edits(); self.feeder.solve()
+        if not fr.get("ok"):
+            self._log(f"! fault current unavailable at {bus}: {fr.get('note')}"); return
+        If = fr["i3ph_ka"] * 1000.0
+        try:
+            r = self.feeder.protection_coordination(devices, fault_current_a=If,
+                                                    fault_bus=bus, cti=0.30)
+        except ValueError as e:
+            self._log(f"! {e}"); return
+        if not r.get("ok"):
+            self._log(f"! {r.get('note')}"); return
+
+        def ts(t):
+            return "no trip" if t == float("inf") else f"{t:.3f}s"
+        L = ["PROTECTION COORDINATION  (3-phase fault, IEC 60909)", "=" * 56,
+             f"fault at bus {r['fault_bus']}:  {r['fault_current_ka']:.2f} kA   CTI = {r['cti']:.2f} s",
+             f"in-path devices (source -> fault): {r['n_devices']}   "
+             f"primary (clears first): {r['primary']}", "",
+             f"  {'device':14}{'bus':6}{'curve':8}{'pickup':>8}{'TDS':>6}{'t_op':>9}"]
+        for d in r["devices"]:
+            L.append(f"  {d['name']:14}{d['bus']:6}{d['curve']:8}"
+                     f"{d['pickup']:>8.0f}{d['tds']:>6.2f}{ts(d['time']):>9}")
+        L += ["", "coordination margins (upstream - downstream, need >= CTI):"]
+        for p in r["pairs"]:
+            tag = "OK" if p["coordinated"] else "** MISCOORDINATED **"
+            L.append(f"  {p['upstream']} -> {p['downstream']}: "
+                     f"{ts(p['t_up'])} - {ts(p['t_dn'])} = {p['margin']:+.3f}s   {tag}")
+        if r["underrated_devices"]:
+            L += ["", f"! interrupting rating below fault current: "
+                      f"{', '.join(r['underrated_devices'])}"]
+        if not r["pairs"]:
+            L += ["", "(single in-path device — nothing to coordinate against)"]
+        self._show_scenario("\n".join(L))
+        self._log(f"protection: {r['n_devices']} device(s), "
+                  f"{r['n_miscoordinated']} miscoordination(s), "
+                  f"{len(r['underrated_devices'])} under-rated")
 
     def run_harmonics(self):
         if not self.solved:
