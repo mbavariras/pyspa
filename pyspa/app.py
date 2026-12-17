@@ -648,6 +648,18 @@ class MainWindow(QtWidgets.QMainWindow):
             cf.addRow(lbl, wid)
         cf.addRow(b3); tabs.addTab(cw, "Cut-in")
 
+        # --- DER / PV ---
+        dw = QtWidgets.QWidget(); df = QtWidgets.QFormLayout(dw)
+        self.pd_bus = QtWidgets.QComboBox()
+        self.pd_kw = le("kW (nameplate)"); self.pd_pf = le("pf (1=unity)")
+        self.pd_phase = QtWidgets.QComboBox(); self.pd_phase.addItems(["3-phase", "a", "b", "c"])
+        b4 = QtWidgets.QPushButton("Add proposed DER / PV"); b4.clicked.connect(self.apply_der_proposal)
+        for lbl, wid in [("Bus", self.pd_bus), ("kW", self.pd_kw),
+                         ("Power factor", self.pd_pf), ("Phase", self.pd_phase)]:
+            df.addRow(lbl, wid)
+        df.addRow(QtWidgets.QLabel("pf>0 injects vars (↑V); pf<0 absorbs (↓rise)"))
+        df.addRow(b4); tabs.addTab(dw, "DER / PV")
+
         lay.addWidget(tabs)
         lay.addWidget(QtWidgets.QLabel("Before → after:"))
         self.prop_delta = QtWidgets.QPlainTextEdit(); self.prop_delta.setReadOnly(True)
@@ -657,7 +669,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def _populate_proposal_inputs(self):
         buses = sorted(self.feeder.buses().keys())
         lines = self.feeder.elements().get("Lines", [])
-        for c in (self.pl_bus, self.pn_from):
+        for c in (self.pl_bus, self.pn_from, self.pd_bus):
             c.clear(); c.addItems(buses)
         self.pn_tmpl.clear(); self.pn_tmpl.addItems(lines)
         self.pc_line.clear(); self.pc_line.addItems(lines)
@@ -680,10 +692,15 @@ class MainWindow(QtWidgets.QMainWindow):
     def _show_delta(self, b, a):
         def f(x):
             return "n/a" if x is None else f"{x:.4f}"
+        hb, ha = b.get("head_kw"), a.get("head_kw")
         lines = [f"losses:  {b['losses_kw']:.1f} → {a['losses_kw']:.1f} kW "
                  f"({a['losses_kw'] - b['losses_kw']:+.1f})",
                  f"Vmin:    {f(b['vmin'])} → {f(a['vmin'])} pu",
-                 f"Vmax:    {f(b['vmax'])} → {f(a['vmax'])} pu", ""]
+                 f"Vmax:    {f(b['vmax'])} → {f(a['vmax'])} pu"]
+        if hb is not None and ha is not None:
+            rev = "  ← feeder EXPORTS (reverse flow)" if ha < 0 else ""
+            lines.append(f"head:    {hb:.0f} → {ha:.0f} kW ({ha - hb:+.0f}){rev}")
+        lines.append("")
         # buses that moved most (or new buses)
         moved = []
         for bus, phs in a["voltages"].items():
@@ -722,6 +739,13 @@ class MainWindow(QtWidgets.QMainWindow):
             self.pc_line.currentText(), self.pc_name.text().strip(), xy,
             _f(self.pc_la.text()), _f(self.pc_lb.text()),
             _f(self.pc_kw.text()), _f(self.pc_kvar.text())))
+
+    def apply_der_proposal(self):
+        ph = self.pd_phase.currentText()
+        phn = None if ph == "3-phase" else {"a": 1, "b": 2, "c": 3}[ph]
+        self._apply_proposal(lambda: self.feeder.add_der(
+            self.pd_bus.currentText(), _f(self.pd_kw.text()),
+            _f(self.pd_pf.text(), 1.0), phn))
 
     def _plots_panel(self):
         w = QtWidgets.QWidget(); lay = QtWidgets.QVBoxLayout(w)
