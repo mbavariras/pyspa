@@ -321,6 +321,91 @@ class Feeder:
                 best_v, best_b = v, n.split(".")[0].lower()
         return best_v, best_b
 
+    # ---- QSTS time-series (daily) ---------------------------------------
+    # typical daily multipliers (hour 0..23): a residential/mixed feeder load
+    # curve (overnight low, morning and evening peaks) and a PV irradiance curve
+    DEFAULT_LOAD_SHAPE = [0.60, 0.55, 0.50, 0.50, 0.55, 0.65, 0.80, 0.90, 0.85,
+                          0.80, 0.78, 0.80, 0.82, 0.80, 0.80, 0.82, 0.90, 1.00,
+                          0.98, 0.90, 0.82, 0.75, 0.68, 0.62]
+    DEFAULT_PV_SHAPE = [0, 0, 0, 0, 0, 0, 0.05, 0.20, 0.45, 0.68, 0.85, 0.95,
+                        1.00, 0.95, 0.85, 0.68, 0.45, 0.20, 0.05, 0, 0, 0, 0, 0]
+
+    def run_qsts(self, load_shape=None, pv_shape=None, step_h=1.0,
+                 vmin_limit=0.95, vmax_limit=1.05):
+        """Run a quasi-static time-series over one day: scale all loads by
+        `load_shape` and all PV/DER irradiance by `pv_shape` (per-step multipliers)
+        and solve each step, so controls (regulators, inverters) act over the day.
+
+        Returns per-step rows (hour, Vmin, Vmax, losses, head_kw, pv_kw, violation)
+        plus a summary: peak head, head energy (kWh), min/max voltage over the day,
+        and the hours spent outside the voltage band. Respects applied
+        edits/proposals; restores the base case (snapshot) afterwards."""
+        load_shape = list(load_shape or self.DEFAULT_LOAD_SHAPE)
+        pv_shape = list(pv_shape or self.DEFAULT_PV_SHAPE)
+        n = len(load_shape)
+        if n < 2:
+            return {"ok": False, "note": "load shape needs at least 2 points"}
+
+        def _mults(seq):
+            return "(" + ",".join(f"{x}" for x in seq) + ")"
+
+        dss.Text.Command(f"New LoadShape._ld npts={n} interval={step_h} mult={_mults(load_shape)}")
+        has_pv = False
+        i = dss.PVsystems.First() if hasattr(dss, "PVsystems") else 0
+        while i:
+            has_pv = True; i = dss.PVsystems.Next()
+        if has_pv:
+            m = min(len(pv_shape), n)
+            dss.Text.Command(f"New LoadShape._pv npts={m} interval={step_h} "
+                             f"mult={_mults(pv_shape[:m])}")
+        # attach shapes
+        i = dss.Loads.First()
+        while i:
+            dss.Text.Command(f"Load.{dss.Loads.Name()}.daily=_ld"); i = dss.Loads.Next()
+        if has_pv:
+            i = dss.PVsystems.First()
+            while i:
+                dss.Text.Command(f"PVSystem.{dss.PVsystems.Name()}.daily=_pv")
+                i = dss.PVsystems.Next()
+
+        dss.Text.Command(f"Set mode=daily stepsize={step_h}h number=1")
+        rows = []
+        for k in range(n):
+            dss.Solution.Solve()
+            conv = dss.Solution.Converged()
+            vals = [v for v in dss.Circuit.AllBusMagPu() if v > 0.01]
+            vmin = min(vals) if vals else None
+            vmax = max(vals) if vals else None
+            p, _q = dss.Circuit.Losses()
+            head = self._head_kw()
+            pv_kw = 0.0
+            if has_pv:
+                i = dss.PVsystems.First()
+                while i:
+                    pv_kw += dss.PVsystems.kW(); i = dss.PVsystems.Next()
+            viol = (vmin is not None and vmin < vmin_limit) or \
+                   (vmax is not None and vmax > vmax_limit)
+            rows.append({"hour": round(k * step_h, 3), "vmin": vmin, "vmax": vmax,
+                         "losses_kw": p / 1000.0, "head_kw": head,
+                         "pv_kw": pv_kw, "converged": conv, "violation": viol})
+
+        dss.Text.Command("Set mode=snap")      # leave daily mode before restoring
+        self._restore_base()
+
+        heads = [r["head_kw"] for r in rows]
+        vmins = [r["vmin"] for r in rows if r["vmin"] is not None]
+        vmaxs = [r["vmax"] for r in rows if r["vmax"] is not None]
+        energy = sum(h * step_h for h in heads)              # kWh over the horizon
+        pv_energy = sum(r["pv_kw"] * step_h for r in rows)
+        return {"ok": True, "rows": rows, "step_h": step_h,
+                "peak_head_kw": max(heads), "min_head_kw": min(heads),
+                "head_energy_kwh": energy, "pv_energy_kwh": pv_energy,
+                "vmin_day": min(vmins) if vmins else None,
+                "vmax_day": max(vmaxs) if vmaxs else None,
+                "violation_hours": sum(1 for r in rows if r["violation"]) * step_h,
+                "vmin_limit": vmin_limit, "vmax_limit": vmax_limit,
+                "has_pv": has_pv}
+
     def hosting_capacity(self, bus, pf=1.0, vmax_limit=1.05, vmin_limit=0.95,
                          step_kw=None, max_kw=None):
         """Sweep PV capacity at `bus` and find how much the feeder can host before
