@@ -54,8 +54,12 @@ a purpose-built **PySide6** interface. See [Architecture](#architecture).
 - **Reliability indices** — **SAIFI / SAIDI / CAIDI** for a radial feeder: each
   series component (line or transformer), when it fails, interrupts every customer
   downstream of it, and the indices sum those interruptions weighted by line length
-  (failure rate per km) and mean repair time. Ranks the components that contribute
-  most outage-time, so reinforcement effort can be aimed where it moves the numbers.
+  (failure rate per km) and mean repair time. Optional **tie-switch restoration**:
+  normally-open ties (modelled as disabled lines) back-feed the customers they can
+  reach once the faulted section is isolated, so those customers are out only for a
+  short switching time rather than the full repair — SAIDI drops while SAIFI holds.
+  Ranks the components that contribute most outage-time, so reinforcement effort can
+  be aimed where it moves the numbers.
 - **Topology check** — flags model defects (buses disconnected from the source,
   duplicate element IDs) and distinguishes them from operational switch-islanding;
   also reports loops, shared/missing bus coordinates. Healthy IEEE feeders report
@@ -89,7 +93,7 @@ a purpose-built **PySide6** interface. See [Architecture](#architecture).
 
 ## Validated
 
-PySPA ships with a **pytest validation harness** (88 tests) that checks the
+PySPA ships with a **pytest validation harness** (91 tests) that checks the
 physics, not just that the code runs:
 
 - Phase-domain fault formulas (3φ/SLG/LL/DLG) agree with OpenDSS explicit faults to
@@ -103,7 +107,7 @@ physics, not just that the code runs:
 
 ```bash
 cd pyspa_validation
-python -m pytest        # 88 passing
+python -m pytest        # 91 passing
 ```
 
 ## Install & run

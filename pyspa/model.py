@@ -324,7 +324,9 @@ class Feeder:
         return best_v, best_b
 
     # ---- reliability indices (SAIFI / SAIDI / CAIDI) --------------------
-    _U2KM = {1: 1.60934, 2: 0.3048, 3: 1.0, 4: 0.001, 5: 0.0003048,
+    # OpenDSS LineUnits -> km. Code 0 ("none") has no declared unit, so the
+    # length is used as given (factor 1.0); unknown codes likewise.
+    _U2KM = {0: 1.0, 1: 1.60934, 2: 0.3048, 3: 1.0, 4: 0.001, 5: 0.0003048,
              6: 2.54e-5, 7: 1e-5}
 
     def _loads_per_bus(self, customers_per_load=None):
@@ -342,30 +344,41 @@ class Feeder:
         return out
 
     def reliability_indices(self, lambda_per_km=0.1, repair_hours=3.0,
-                            transformer_lambda=0.01, customers_per_load=None):
+                            transformer_lambda=0.01, customers_per_load=None,
+                            switching_hours=None, ties=None):
         """Radial-feeder reliability indices. Each series component (line or
         transformer), when it fails, interrupts every customer downstream of it;
         the indices sum those interruptions over the feeder.
 
         lambda_per_km: line failure rate (interruptions/year per km);
         transformer_lambda: per-transformer failure rate (interruptions/year);
-        repair_hours: mean restoration time. customers_per_load optionally weights
-        each load (default 1 customer each).
+        repair_hours: mean restoration (repair) time. customers_per_load
+        optionally weights each load (default 1 customer each).
+
+        Tie-switch restoration (optional): when switching_hours is given, a
+        downstream customer who can be back-fed from the source through a
+        normally-open tie (after the faulted section is isolated) is out only
+        for switching_hours, not the full repair. Ties are the feeder's
+        disabled ("normally open") lines, plus any extra (busA, busB) pairs in
+        `ties`. The customer is still counted interrupted (SAIFI is unchanged);
+        only its outage duration — and so SAIDI — is reduced. Without
+        switching_hours no back-feed is credited (the conservative case).
 
         SAIFI = Σ λ·N_down / N_total   (interruptions/customer/year)
-        SAIDI = Σ λ·r·N_down / N_total (interruption-hours/customer/year)
-        CAIDI = SAIDI / SAIFI          (hours per interruption)
-        Assumes a radial topology with no automatic back-feed (the conservative
-        planning case); meshed/tie sections are not modelled."""
+        SAIDI = Σ λ·t·N_i / N_total    (interruption-hours/customer/year,
+                 t = switching_hours for back-fed customers, else repair_hours)
+        CAIDI = SAIDI / SAIFI          (hours per interruption)"""
         import collections
         cust = self._loads_per_bus(customers_per_load)
         n_total = sum(cust.values())
         if n_total <= 0:
             return {"ok": False, "note": "no customers (loads) to assess"}
 
-        # full series-connectivity graph (lines + transformers), all in service
+        # base operating graph = IN-SERVICE series elements (lines + transformers);
+        # normally-open (disabled) lines are held back as tie switches.
         adj = collections.defaultdict(set)
-        comps = []            # (label, b1, b2, lam)
+        comps = []                 # faultable in-service components
+        tie_edges = set()          # normally-open ties, closed only to back-feed
         for el in dss.Circuit.AllElementNames():
             low = el.lower()
             if low.startswith("line."):
@@ -373,41 +386,64 @@ class Feeder:
                 dss.Lines.Name(nm)
                 b1 = dss.Lines.Bus1().split(".")[0].lower()
                 b2 = dss.Lines.Bus2().split(".")[0].lower()
-                km = dss.Lines.Length() * self._U2KM.get(dss.Lines.Units(), 0.3048)
+                dss.Circuit.SetActiveElement(el)
+                if not dss.CktElement.Enabled():
+                    tie_edges.add(frozenset((b1, b2)))      # normally-open tie
+                    continue
+                km = dss.Lines.Length() * self._U2KM.get(dss.Lines.Units(), 1.0)
                 comps.append((el, b1, b2, lambda_per_km * km))
                 adj[b1].add(b2); adj[b2].add(b1)
             elif low.startswith("transformer."):
                 dss.Circuit.SetActiveElement(el)
+                if not dss.CktElement.Enabled():
+                    continue
                 bs = [b.split(".")[0].lower() for b in dss.CktElement.BusNames()]
                 if len(bs) >= 2:
                     comps.append((el, bs[0], bs[1], transformer_lambda))
                     adj[bs[0]].add(bs[1]); adj[bs[1]].add(bs[0])
+        for a, b in (ties or []):
+            tie_edges.add(frozenset((a.lower(), b.lower())))
 
         src = self._source_bus()
+        use_ties = switching_hours is not None and bool(tie_edges)
 
-        def downstream_customers(b1, b2):
-            # buses unreachable from the source when the (b1,b2) edge is cut
+        def reachable(cut, extra):
+            # buses reachable from src over adj, minus edge `cut`, plus `extra` edges
+            nbr = collections.defaultdict(set, {k: set(v) for k, v in adj.items()})
+            for e in extra:
+                a, b = tuple(e)
+                nbr[a].add(b); nbr[b].add(a)
             seen = {src}; q = collections.deque([src])
             while q:
                 u = q.popleft()
-                for v in adj[u]:
-                    if {u, v} == {b1, b2}:
+                for v in nbr[u]:
+                    if {u, v} == set(cut) or v in seen:
                         continue
-                    if v not in seen:
-                        seen.add(v); q.append(v)
-            return sum(cust[b] for b in cust if b not in seen)
+                    seen.add(v); q.append(v)
+            return seen
 
         rows, saifi_sum, saidi_sum = [], 0.0, 0.0
         for label, b1, b2, lam in comps:
-            n_down = downstream_customers(b1, b2)
+            served = reachable({b1, b2}, [])             # still fed, fault isolated
+            down = [b for b in cust if b not in served]  # interrupted customers
+            n_down = sum(cust[b] for b in down)
             if n_down <= 0:
                 continue
+            if use_ties:
+                backfed = reachable({b1, b2}, tie_edges)   # fed after closing ties
+                n_rest = sum(cust[b] for b in down if b in backfed)
+            else:
+                n_rest = 0.0
+            n_sust = n_down - n_rest
+            dur = switching_hours if use_ties else repair_hours
+            saidi_c = lam * (dur * n_rest + repair_hours * n_sust) / n_total
             saifi_sum += lam * n_down
-            saidi_sum += lam * repair_hours * n_down
+            saidi_sum += saidi_c * n_total
             rows.append({"component": label, "lambda": lam,
-                         "customers_down": n_down,
+                         "customers_down": n_down, "customers_restorable": n_rest,
+                         "customers_sustained": n_sust,
                          "saifi_contrib": lam * n_down / n_total,
-                         "saidi_contrib": lam * repair_hours * n_down / n_total})
+                         "saidi_contrib": saidi_c})
 
         saifi = saifi_sum / n_total
         saidi = saidi_sum / n_total
@@ -416,7 +452,9 @@ class Feeder:
                 "saifi": saifi, "saidi": saidi,
                 "caidi": (saidi / saifi) if saifi > 0 else 0.0,
                 "lambda_per_km": lambda_per_km, "repair_hours": repair_hours,
-                "transformer_lambda": transformer_lambda, "rows": rows}
+                "transformer_lambda": transformer_lambda,
+                "switching_hours": switching_hours if use_ties else None,
+                "n_ties": len(tie_edges) if use_ties else 0, "rows": rows}
 
     # ---- QSTS time-series (daily) ---------------------------------------
     # typical daily multipliers (hour 0..23): a residential/mixed feeder load
