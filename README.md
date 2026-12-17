@@ -62,6 +62,10 @@ a purpose-built **PySide6** interface. See [Architecture](#architecture).
   before a limit binds (overvoltage or thermal), reporting where reverse power flow
   begins. Honest about confounders: a regulator that holds voltage, or default line
   ratings already over 100 %, are flagged rather than reported as a false limit.
+- **QSTS daily time-series** — run a 24-hour quasi-static simulation with
+  time-varying load and PV-irradiance profiles, so controls act over the day;
+  reports the daily head profile, energy, voltage range and violation hours, and
+  plots the duck curve (feeder head vs PV output).
 - **Plots** — voltage-vs-distance and VUF-vs-distance profiles with limit bands, a
   **voltage heat-map** of the feeder (buses coloured on a continuous scale, lines
   for context), and a **phasor diagram** showing the three-phase voltage phasors at
@@ -79,7 +83,7 @@ a purpose-built **PySide6** interface. See [Architecture](#architecture).
 
 ## Validated
 
-PySPA ships with a **pytest validation harness** (77 tests) that checks the
+PySPA ships with a **pytest validation harness** (80 tests) that checks the
 physics, not just that the code runs:
 
 - Phase-domain fault formulas (3φ/SLG/LL/DLG) agree with OpenDSS explicit faults to
@@ -93,7 +97,7 @@ physics, not just that the code runs:
 
 ```bash
 cd pyspa_validation
-python -m pytest        # 77 passing
+python -m pytest        # 80 passing
 ```
 
 ## Install & run
@@ -153,9 +157,8 @@ The MVP (Phases 0–2 of the PRD) plus several planning features are complete:
 power flow, schematic, all fault types, editing, proposals, scenarios, voltage
 angle, %VUF, plotting, export, and IEEE-13/34/123 validation.
 
-The PRD's modelling roadmap (power flow, faults, DER, structured import,
-line geometry) is substantially complete; remaining items are later-phase
-(QSTS time-series, reliability indices, harmonics).
+The PRD's modelling roadmap is substantially complete; remaining later-phase
+items are reliability indices (SAIDI/SAIFI) and harmonics.
 
 ## Contributing
 

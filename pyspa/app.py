@@ -197,6 +197,7 @@ class MainWindow(QtWidgets.QMainWindow):
         act("Topology check", self.run_topology_check, am)
         act("Allocate loads to feeder head…", self.run_allocate, am)
         act("DER hosting capacity…", self.run_hosting_capacity, am)
+        act("QSTS daily time-series", self.run_qsts, am)
         act("About", self._about, hm)
 
     # ---- workflow -------------------------------------------------------
@@ -559,6 +560,59 @@ class MainWindow(QtWidgets.QMainWindow):
         self._log(f"hosting capacity @ {bus}: "
                   + (f"{cap:.0f} kW ({r['binding']})" if cap is not None
                      else f"none within {r['max_kw']:.0f} kW"))
+
+    def run_qsts(self):
+        if not self.solved:
+            self._log("! solve the power flow first"); return
+        self._log("running QSTS daily time-series …")
+        r = self.feeder.run_qsts()
+        if not r.get("ok"):
+            self._log(f"! {r.get('note')}"); return
+        self._refresh_results()
+        self._last_qsts = r
+        L = ["QSTS — DAILY TIME-SERIES", "=" * 52,
+             f"horizon: {len(r['rows'])} steps @ {r['step_h']}h   "
+             f"(default load" + (" + PV irradiance" if r['has_pv'] else "") + " shapes)",
+             f"peak head demand : {r['peak_head_kw']:.0f} kW   "
+             f"min head : {r['min_head_kw']:.0f} kW"
+             + ("  (<0 = export)" if r['min_head_kw'] < 0 else ""),
+             f"head energy      : {r['head_energy_kwh']:.0f} kWh/day"
+             + (f"   PV energy : {r['pv_energy_kwh']:.0f} kWh/day" if r['has_pv'] else ""),
+             f"voltage over day : {r['vmin_day']:.4f} – {r['vmax_day']:.4f} pu   "
+             f"(limits {r['vmin_limit']:.2f}–{r['vmax_limit']:.2f})",
+             f"hours in violation: {r['violation_hours']:.1f} h", "",
+             f"{'hour':>5}{'head kW':>10}{'Vmin':>9}{'Vmax':>9}"
+             + ("{:>9}".format("PV kW") if r['has_pv'] else "")]
+        for row in r["rows"]:
+            flag = "  <-- violation" if row["violation"] else ""
+            line = (f"{row['hour']:5.0f}{row['head_kw']:10.0f}"
+                    f"{row['vmin']:9.4f}{row['vmax']:9.4f}")
+            if r["has_pv"]:
+                line += f"{row['pv_kw']:9.0f}"
+            L.append(line + flag)
+        self._show_scenario("\n".join(L))
+        # plot the daily head/PV profile
+        try:
+            self._plot_qsts(r)
+        except Exception as e:  # noqa
+            self._log(f"(qsts plot skipped: {e})")
+        self._log(f"QSTS: peak {r['peak_head_kw']:.0f} kW, "
+                  f"{r['violation_hours']:.0f} h in violation")
+
+    def _plot_qsts(self, r):
+        ax = self.plot_canvas._new_axes()
+        hrs = [row["hour"] for row in r["rows"]]
+        ax.plot(hrs, [row["head_kw"] for row in r["rows"]], color="#4a90d9",
+                marker="o", ms=3, label="feeder head")
+        ax.axhline(0, color="#d6453d", lw=0.8, ls="--", alpha=0.7)
+        if r["has_pv"]:
+            ax.plot(hrs, [row["pv_kw"] for row in r["rows"]], color="#e0a82e",
+                    marker="o", ms=3, label="PV output")
+        ax.legend(fontsize=8, facecolor="#161b2c", edgecolor="#2a3350", labelcolor="#e6e9f0")
+        self.plot_canvas._style("Hour of day", "Power (kW)", "QSTS daily profile")
+        self.plot_canvas.draw()
+        idx = self._results_tabs.indexOf(self.plot_canvas.parent())
+        # leave the Scenarios tab active (table is the primary view); plot is ready
 
     def _show_scenario(self, text):
         self.scenario_out.setPlainText(text)
