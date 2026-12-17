@@ -655,22 +655,39 @@ class MainWindow(QtWidgets.QMainWindow):
             value=3.0, min=0.0, max=1000.0, decimals=2)
         if not ok2:
             return
+        sw, ok3 = QtWidgets.QInputDialog.getDouble(
+            self, "Reliability indices",
+            "Tie-switch restoration time (hours), 0 = no back-feed:\n"
+            "(normally-open lines in the model act as ties)",
+            value=0.0, min=0.0, max=1000.0, decimals=2)
+        switching = sw if (ok3 and sw > 0) else None
         self._log("computing reliability indices …")
-        r = self.feeder.reliability_indices(lambda_per_km=lam, repair_hours=rep)
+        r = self.feeder.reliability_indices(lambda_per_km=lam, repair_hours=rep,
+                                            switching_hours=switching)
         if not r.get("ok"):
             self._log(f"! {r.get('note')}"); return
-        L = ["RELIABILITY INDICES  (radial, no back-feed)", "=" * 52,
+        backfed = r.get("switching_hours") is not None
+        head = (f"radial, {r['n_ties']} tie(s), {r['switching_hours']} h switching"
+                if backfed else "radial, no back-feed")
+        L = [f"RELIABILITY INDICES  ({head})", "=" * 56,
              f"customers (loads): {r['n_customers']:.0f}   series components: {r['n_components']}",
              f"line failure rate: {r['lambda_per_km']} /yr/km   "
              f"transformer: {r['transformer_lambda']} /yr   repair: {r['repair_hours']} h", "",
              f">> SAIFI = {r['saifi']:.3f} interruptions/customer/year",
              f">> SAIDI = {r['saidi']:.3f} interruption-hours/customer/year",
              f">> CAIDI = {r['caidi']:.3f} hours/interruption", "",
-             "top contributors (by SAIDI):",
-             f"  {'component':18}{'λ/yr':>8}{'cust.down':>10}{'SAIDI':>9}"]
-        for row in r["rows"][:15]:
-            L.append(f"  {row['component']:18}{row['lambda']:>8.4f}"
-                     f"{row['customers_down']:>10.0f}{row['saidi_contrib']:>9.4f}")
+             "top contributors (by SAIDI):"]
+        if backfed:
+            L.append(f"  {'component':18}{'λ/yr':>8}{'down':>6}{'rest':>6}{'sust':>6}{'SAIDI':>9}")
+            for row in r["rows"][:15]:
+                L.append(f"  {row['component']:18}{row['lambda']:>8.4f}"
+                         f"{row['customers_down']:>6.0f}{row['customers_restorable']:>6.0f}"
+                         f"{row['customers_sustained']:>6.0f}{row['saidi_contrib']:>9.4f}")
+        else:
+            L.append(f"  {'component':18}{'λ/yr':>8}{'cust.down':>10}{'SAIDI':>9}")
+            for row in r["rows"][:15]:
+                L.append(f"  {row['component']:18}{row['lambda']:>8.4f}"
+                         f"{row['customers_down']:>10.0f}{row['saidi_contrib']:>9.4f}")
         self._show_scenario("\n".join(L))
         self._log(f"reliability: SAIFI={r['saifi']:.3f}, SAIDI={r['saidi']:.3f}, "
                   f"CAIDI={r['caidi']:.2f}h")
