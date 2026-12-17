@@ -70,88 +70,86 @@ def _nodes(row, phases):
 
 
 # ---- Excel -> spec ----------------------------------------------------------
-def read_excel_feeder(path: str) -> dict:
-    """Parse an .xlsx feeder workbook into a plain spec dict."""
-    import openpyxl
-    wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
-    sheets = {name.lower(): wb[name] for name in wb.sheetnames}
-
-    def rows(name):
-        return list(_sheet_rows(sheets[name])) if name in sheets else []
-
-    src_rows = rows("source")
-    if not src_rows:
-        raise ValueError("workbook has no 'Source' sheet (need bus, kv)")
-    s = src_rows[0]
-    source = {
-        "bus": _str(s.get("bus")), "kv": _num(s.get("kv")),
-        "pu": _num(s.get("pu"), 1.0),
-        "mvasc3": _num(s.get("mvasc3"), 0.0), "mvasc1": _num(s.get("mvasc1"), 0.0),
-        "x1r1": _num(s.get("x1r1"), 4.0), "x0r0": _num(s.get("x0r0"), 3.0),
+# ---- row normalisers (format-independent; shared by Excel/JSON/CSV) ----------
+def _norm_source(r: dict) -> dict:
+    s = {
+        "bus": _str(r.get("bus")), "kv": _num(r.get("kv")),
+        "pu": _num(r.get("pu"), 1.0),
+        "mvasc3": _num(r.get("mvasc3"), 0.0), "mvasc1": _num(r.get("mvasc1"), 0.0),
+        "x1r1": _num(r.get("x1r1"), 4.0), "x0r0": _num(r.get("x0r0"), 3.0),
     }
-    if not source["bus"] or source["kv"] <= 0:
-        raise ValueError("Source sheet needs a bus name and a positive kv")
+    if not s["bus"] or s["kv"] <= 0:
+        raise ValueError("Source needs a bus name and a positive kv")
+    return s
 
-    lines = []
-    for r in rows("lines"):
-        nm = _str(r.get("name"))
-        if not nm:
-            continue
-        ph = int(_num(r.get("phases"), 3))
-        lines.append({
-            "name": nm, "bus1": _str(r.get("bus1")), "bus2": _str(r.get("bus2")),
-            "phases": ph, "nodes": _nodes(r, ph),
-            "length": _num(r.get("length"), 1.0), "units": _str(r.get("units"), "m"),
-            "r1": _num(r.get("r1")), "x1": _num(r.get("x1")),
-            "r0": _num(r.get("r0"), _num(r.get("r1"))),
-            "x0": _num(r.get("x0"), _num(r.get("x1"))),
-            "c1": _num(r.get("c1"), 0.0), "c0": _num(r.get("c0"), 0.0),
-            "normamps": _num(r.get("normamps"), 0.0),
-            "emergamps": _num(r.get("emergamps"), 0.0),
-        })
 
-    loads = []
-    for r in rows("loads"):
-        nm = _str(r.get("name"))
-        if not nm:
-            continue
-        ph = int(_num(r.get("phases"), 3))
-        loads.append({
-            "name": nm, "bus": _str(r.get("bus")), "phases": ph,
-            "nodes": _nodes(r, ph), "kv": _num(r.get("kv"), 0.0),
-            "kw": _num(r.get("kw")), "kvar": _num(r.get("kvar"), 0.0),
-            "conn": _str(r.get("conn"), "wye"), "model": int(_num(r.get("model"), 1)),
-        })
+def _norm_line(r: dict) -> dict:
+    ph = int(_num(r.get("phases"), 3))
+    return {
+        "name": _str(r.get("name")), "bus1": _str(r.get("bus1")),
+        "bus2": _str(r.get("bus2")), "phases": ph, "nodes": _nodes(r, ph),
+        "length": _num(r.get("length"), 1.0), "units": _str(r.get("units"), "m"),
+        "r1": _num(r.get("r1")), "x1": _num(r.get("x1")),
+        "r0": _num(r.get("r0"), _num(r.get("r1"))),
+        "x0": _num(r.get("x0"), _num(r.get("x1"))),
+        "c1": _num(r.get("c1"), 0.0), "c0": _num(r.get("c0"), 0.0),
+        "normamps": _num(r.get("normamps"), 0.0),
+        "emergamps": _num(r.get("emergamps"), 0.0),
+    }
 
-    transformers = []
-    for r in rows("transformers"):
-        nm = _str(r.get("name"))
-        if not nm:
-            continue
-        ph = int(_num(r.get("phases"), 3))
-        # impedance: prefer explicit %X (xhl) and %R (loadloss); else derive from
-        # %Z and X/R ratio (common on utility nameplates).
-        xhl = _num(r.get("xhl_pct"), _num(r.get("x_pct")))
-        rpct = _num(r.get("loadloss_pct"), _num(r.get("r_pct")))
-        z = _num(r.get("z_pct"))
-        xr = _num(r.get("xr_ratio"))
-        if xhl <= 0 and z > 0:
-            if xr > 0:
-                xhl = z * xr / math.sqrt(1 + xr * xr)
-                rpct = rpct or z / math.sqrt(1 + xr * xr)
-            else:
-                xhl = z            # treat %Z as reactance when X/R unknown
-        transformers.append({
-            "name": nm, "hv_bus": _str(r.get("hv_bus")), "lv_bus": _str(r.get("lv_bus")),
-            "phases": ph, "nodes": _nodes(r, ph),
-            "kv_hv": _num(r.get("kv_hv")), "kv_lv": _num(r.get("kv_lv")),
-            "kva": _num(r.get("kva")), "xhl": xhl, "loadloss": rpct,
-            "conn_hv": _str(r.get("conn_hv"), "delta"),
-            "conn_lv": _str(r.get("conn_lv"), "wye"),
-        })
+
+def _norm_load(r: dict) -> dict:
+    ph = int(_num(r.get("phases"), 3))
+    return {
+        "name": _str(r.get("name")), "bus": _str(r.get("bus")), "phases": ph,
+        "nodes": _nodes(r, ph), "kv": _num(r.get("kv"), 0.0),
+        "kw": _num(r.get("kw")), "kvar": _num(r.get("kvar"), 0.0),
+        "conn": _str(r.get("conn"), "wye"), "model": int(_num(r.get("model"), 1)),
+    }
+
+
+def _norm_transformer(r: dict) -> dict:
+    ph = int(_num(r.get("phases"), 3))
+    # impedance: prefer explicit %X (xhl) and %R (loadloss); else derive from %Z
+    # and X/R ratio (common on utility nameplates).
+    xhl = _num(r.get("xhl_pct"), _num(r.get("x_pct")))
+    rpct = _num(r.get("loadloss_pct"), _num(r.get("r_pct")))
+    z = _num(r.get("z_pct"))
+    xr = _num(r.get("xr_ratio"))
+    if xhl <= 0 and z > 0:
+        if xr > 0:
+            xhl = z * xr / math.sqrt(1 + xr * xr)
+            rpct = rpct or z / math.sqrt(1 + xr * xr)
+        else:
+            xhl = z            # treat %Z as reactance when X/R unknown
+    return {
+        "name": _str(r.get("name")), "hv_bus": _str(r.get("hv_bus")),
+        "lv_bus": _str(r.get("lv_bus")), "phases": ph, "nodes": _nodes(r, ph),
+        "kv_hv": _num(r.get("kv_hv")), "kv_lv": _num(r.get("kv_lv")),
+        "kva": _num(r.get("kva")), "xhl": xhl, "loadloss": rpct,
+        "conn_hv": _str(r.get("conn_hv"), "delta"),
+        "conn_lv": _str(r.get("conn_lv"), "wye"),
+    }
+
+
+def _spec_from_tables(name: str, tables: dict) -> dict:
+    """Build a feeder spec from format-independent tables: each of 'source',
+    'lines', 'loads', 'transformers', 'buses', 'ratings' is a list of row-dicts
+    keyed by lowercased column name. Shared by the Excel, JSON and CSV readers."""
+    def t(key):
+        return tables.get(key, []) or []
+
+    src_rows = t("source")
+    if not src_rows:
+        raise ValueError("feeder has no 'source' (need bus, kv)")
+    source = _norm_source(src_rows[0])
+
+    lines = [_norm_line(r) for r in t("lines") if _str(r.get("name"))]
+    loads = [_norm_load(r) for r in t("loads") if _str(r.get("name"))]
+    transformers = [_norm_transformer(r) for r in t("transformers") if _str(r.get("name"))]
 
     coords, bus_kv = {}, {}
-    for r in rows("buses"):
+    for r in t("buses"):
         nm = _str(r.get("name")).lower()
         if not nm:
             continue
@@ -161,16 +159,94 @@ def read_excel_feeder(path: str) -> dict:
             bus_kv[nm] = _num(r.get("kv"))
 
     ratings = {}
-    for r in rows("ratings"):
+    for r in t("ratings"):
         ln = _str(r.get("line"))
         if ln:
             ratings[ln.lower()] = (_num(r.get("normamps")), _num(r.get("emergamps")))
 
-    name = os.path.splitext(os.path.basename(path))[0]
     name = "".join(c if c.isalnum() else "_" for c in name) or "imported"
     return {"name": name, "source": source, "lines": lines, "loads": loads,
             "transformers": transformers, "coords": coords, "bus_kv": bus_kv,
             "ratings": ratings}
+
+
+# ---- format readers (each produces the same spec) ---------------------------
+_TABLES = ("source", "lines", "loads", "transformers", "buses", "ratings")
+
+
+def read_excel_feeder(path: str) -> dict:
+    """Parse an .xlsx feeder workbook into a spec dict."""
+    import openpyxl
+    wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
+    sheets = {n.lower(): wb[n] for n in wb.sheetnames}
+    tables = {k: list(_sheet_rows(sheets[k])) for k in _TABLES if k in sheets}
+    if "source" not in tables:
+        raise ValueError("workbook has no 'Source' sheet (need bus, kv)")
+    name = os.path.splitext(os.path.basename(path))[0]
+    return _spec_from_tables(name, tables)
+
+
+def read_json_feeder(path: str) -> dict:
+    """Parse a .json feeder (one file; arrays mirror the Excel sheets) into a spec.
+    Each table is an array of objects; 'source' may be a single object or a
+    one-element array. Keys are lowercased so they match the Excel column names."""
+    import json
+    with open(path) as fh:
+        data = json.load(fh)
+    if not isinstance(data, dict):
+        raise ValueError("JSON feeder must be an object with 'source'/'lines'/…")
+
+    def lower_rows(v):
+        if v is None:
+            return []
+        if isinstance(v, dict):               # a single object (e.g. source)
+            v = [v]
+        out = []
+        for row in v:
+            if isinstance(row, dict):
+                out.append({str(k).lower(): val for k, val in row.items()})
+        return out
+
+    tables = {k: lower_rows(data.get(k)) for k in _TABLES}
+    if not tables.get("source"):
+        raise ValueError("JSON feeder has no 'source' (need bus, kv)")
+    name = _str(data.get("name")) or os.path.splitext(os.path.basename(path))[0]
+    return _spec_from_tables(name, tables)
+
+
+def read_csv_feeder(path: str) -> dict:
+    """Parse a feeder from a folder of CSVs (source.csv, lines.csv, loads.csv, and
+    optionally transformers.csv, buses.csv, ratings.csv). `path` may be the folder
+    or any one of those .csv files inside it. Headers are the Excel column names."""
+    import csv
+    folder = path if os.path.isdir(path) else os.path.dirname(path)
+    tables = {}
+    for k in _TABLES:
+        fp = os.path.join(folder, k + ".csv")
+        if os.path.exists(fp):
+            with open(fp, newline="") as fh:
+                rows = []
+                for row in csv.DictReader(fh):
+                    rows.append({str(c).lower(): v for c, v in row.items() if c})
+                tables[k] = rows
+    if not tables.get("source"):
+        raise ValueError(f"no source.csv found in {folder}")
+    name = os.path.basename(os.path.normpath(folder))
+    return _spec_from_tables(name, tables)
+
+
+def read_feeder(path: str) -> dict:
+    """Dispatch to the right reader by extension (or folder → CSV)."""
+    if os.path.isdir(path):
+        return read_csv_feeder(path)
+    ext = os.path.splitext(path)[1].lower()
+    if ext in (".xlsx", ".xlsm"):
+        return read_excel_feeder(path)
+    if ext == ".json":
+        return read_json_feeder(path)
+    if ext == ".csv":
+        return read_csv_feeder(path)
+    raise ValueError(f"unsupported feeder file type: {ext or path}")
 
 
 def _bus_base_kv(spec: dict) -> dict:
@@ -258,15 +334,25 @@ def spec_to_dss(spec: dict, dss_path: str) -> str:
     return dss_path
 
 
-def import_excel_feeder(xlsx_path: str, out_dss: str = None) -> Feeder:
-    """Read an .xlsx feeder, transpile it to OpenDSS, load and return the Feeder.
-    The generated .dss is written next to the workbook (or `out_dss`) and is a
-    reusable OpenDSS model in its own right."""
-    spec = read_excel_feeder(xlsx_path)
+def import_feeder(path: str, out_dss: str = None) -> Feeder:
+    """Read a feeder from Excel (.xlsx), JSON (.json) or CSV (a folder, or any
+    .csv in it), transpile it to OpenDSS, load and return the Feeder. The
+    generated .dss is a reusable OpenDSS model in its own right."""
+    spec = read_feeder(path)
     if out_dss is None:
-        out_dss = os.path.splitext(xlsx_path)[0] + ".dss"
+        base = os.path.normpath(path)
+        if os.path.isdir(base) or os.path.splitext(base)[1].lower() == ".csv":
+            folder = base if os.path.isdir(base) else os.path.dirname(base)
+            out_dss = os.path.join(folder, spec["name"] + ".dss")
+        else:
+            out_dss = os.path.splitext(base)[0] + ".dss"
     spec_to_dss(spec, out_dss)
     return Feeder().load(out_dss)
+
+
+def import_excel_feeder(xlsx_path: str, out_dss: str = None) -> Feeder:
+    """Backward-compatible alias of import_feeder for .xlsx feeders."""
+    return import_feeder(xlsx_path, out_dss)
 
 
 # ---- data overlay -----------------------------------------------------------
