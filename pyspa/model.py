@@ -109,6 +109,36 @@ class Feeder:
         self.edits.append(cmd); self._finalise()
         return True, name
 
+    def add_der(self, bus: str, kw: float, pf: float = 1.0, phase: int | None = None):
+        """Propose a distributed-energy / PV inverter at an existing bus (rooftop
+        solar etc.), as a snapshot nameplate injection (irradiance = 1). Modelled
+        as an OpenDSS PVSystem so inverter controls can be added later.
+
+        pf uses the OpenDSS sign convention: pf = 1 injects real power only;
+        pf > 0 (<1) also *injects* reactive, raising voltage further; pf < 0
+        *absorbs* reactive, mitigating the voltage rise — the high-penetration
+        inverter approach. phase=None → 3-phase; else a single-phase unit."""
+        if dss.Circuit.SetActiveBus(bus) < 0:
+            return False, f"bus not found: {bus}"
+        if kw <= 0:
+            return False, "DER kW must be positive"
+        name = self._next_name("prop_der_")
+        kva = kw / abs(pf) if pf and abs(pf) < 1 else kw * 1.1   # inverter headroom
+        if phase:
+            kv = self._bus_kv_ll(bus) / (3 ** 0.5)
+            conn = f"{bus}.{phase}"; ph = 1
+        else:
+            kv = self._bus_kv_ll(bus); conn = bus; ph = 3
+        cmd = (f"New PVSystem.{name} bus1={conn} phases={ph} kv={kv:.4f} "
+               f"kVA={kva:.4f} Pmpp={kw} irradiance=1 pf={pf} "
+               f"%cutin=0 %cutout=0 vminpu=0.8 vmaxpu=1.2")
+        try:
+            dss.Text.Command(cmd)
+        except Exception as e:  # noqa
+            return False, str(e)
+        self.edits.append(cmd); self._finalise()
+        return True, name
+
     def _line_spec(self, line_name: str):
         """Effective per-length R/X/C matrices (unit-correct), units, phases, buses."""
         try:
@@ -457,7 +487,7 @@ class Feeder:
         """Capture the current solved state for before/after comparison."""
         s = self.summary()
         return {"losses_kw": s["losses_kw"], "vmin": s["vmin"], "vmax": s["vmax"],
-                "voltages": self.bus_voltages_pu()}
+                "head_kw": self._head_kw(), "voltages": self.bus_voltages_pu()}
 
     def losses_kw_kvar(self):
         p, q = dss.Circuit.Losses()          # returned in W, var

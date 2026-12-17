@@ -43,8 +43,10 @@ a purpose-built **PySide6** interface. See [Architecture](#architecture).
 - **Model editing** — apply OpenDSS edits and switching (enable/disable), with an
   edit log and revert.
 - **What-if proposals** — add a proposed load, a proposed line to a new/existing
-  bus, or a **cut-in** (split a line at a new bus), each with a before → after
-  delta on losses, voltage range and affected buses. Proposals stack.
+  bus, a **cut-in** (split a line at a new bus), or a **DER / PV unit** (rooftop
+  solar — shows the local voltage rise and whether high penetration reverses power
+  flow at the head), each with a before → after delta on losses, voltage range,
+  head demand and affected buses. Proposals stack.
 - **Scenario analysis** — **load-growth sweep** (finds the load level that first
   breaches voltage limits) and **N-1 contingency** screening (ranks outages by
   load lost / undervoltage / line loading).
@@ -70,7 +72,7 @@ a purpose-built **PySide6** interface. See [Architecture](#architecture).
 
 ## Validated
 
-PySPA ships with a **pytest validation harness** (63 tests) that checks the
+PySPA ships with a **pytest validation harness** (67 tests) that checks the
 physics, not just that the code runs:
 
 - Phase-domain fault formulas (3φ/SLG/LL/DLG) agree with OpenDSS explicit faults to
@@ -84,7 +86,7 @@ physics, not just that the code runs:
 
 ```bash
 cd pyspa_validation
-python -m pytest        # 63 passing
+python -m pytest        # 67 passing
 ```
 
 ## Install & run
@@ -144,8 +146,8 @@ The MVP (Phases 0–2 of the PRD) plus several planning features are complete:
 power flow, schematic, all fault types, editing, proposals, scenarios, voltage
 angle, %VUF, plotting, export, and IEEE-13/34/123 validation.
 
-Planned next: phasor/heat-map plots and the later-phase modelling work (DER/inverters, load allocation, line-geometry
-parameter calculation).
+Planned next: inverter Volt-VAR / Volt-Watt control and DER hosting-capacity
+sweeps (snapshot PV is in), and line-geometry parameter calculation.
 
 ## Contributing
 
