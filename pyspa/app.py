@@ -728,7 +728,8 @@ class MainWindow(QtWidgets.QMainWindow):
         row = QtWidgets.QHBoxLayout()
         row.addWidget(QtWidgets.QLabel("Plot:"))
         self.plot_kind = QtWidgets.QComboBox()
-        self.plot_kind.addItems(["Voltage profile", "Voltage unbalance (VUF)"])
+        self.plot_kind.addItems(["Voltage profile", "Voltage unbalance (VUF)",
+                                 "Voltage heat-map", "Phasor diagram (selected bus)"])
         self.plot_kind.currentIndexChanged.connect(self._refresh_plot)
         row.addWidget(self.plot_kind)
         b = QtWidgets.QPushButton("Save PNG…"); b.clicked.connect(self._save_plot)
@@ -741,11 +742,23 @@ class MainWindow(QtWidgets.QMainWindow):
     def _refresh_plot(self):
         if not self.solved:
             return
-        dist = self.feeder.bus_distances()
-        if self.plot_kind.currentIndex() == 0:
-            self.plot_canvas.voltage_profile(dist, self.feeder.bus_voltages_pu())
+        kind = self.plot_kind.currentIndex()
+        if kind == 0:
+            self.plot_canvas.voltage_profile(
+                self.feeder.bus_distances(), self.feeder.bus_voltages_pu())
+        elif kind == 1:
+            self.plot_canvas.vuf_profile(
+                self.feeder.bus_distances(), self.feeder.voltage_unbalance())
+        elif kind == 2:
+            coords = {b: (d["x"], d["y"]) for b, d in self.feeder.buses().items()
+                      if d["x"] or d["y"]}
+            edges = [(ln["bus1"], ln["bus2"]) for ln in self.feeder.lines()]
+            self.plot_canvas.voltage_heatmap(coords, self.feeder.bus_voltages_pu(), edges)
         else:
-            self.plot_canvas.vuf_profile(dist, self.feeder.voltage_unbalance())
+            bus = self.fault_bus.currentText() or (
+                sorted(self.feeder.buses())[0] if self.feeder.buses() else "")
+            self.plot_canvas.phasor_diagram(
+                bus, self.feeder.bus_voltages_pu(), self.feeder.bus_angles())
 
     def _save_plot(self):
         if not self.solved:

@@ -31,9 +31,15 @@ class PlotCanvas(FigureCanvasQTAgg):
     def clear(self):
         self.ax.clear()
 
+    def _new_axes(self):
+        """Fresh axes on a cleared figure (also clears any colorbar)."""
+        self.fig.clear()
+        self.ax = self.fig.add_subplot(111)
+        return self.ax
+
     def voltage_profile(self, dist, vpu, vmin_lim=0.95, vmax_lim=1.05):
         """Scatter of per-phase voltage vs distance from source, with ANSI band."""
-        self.ax.clear()
+        self._new_axes()
         # ANSI band
         self.ax.axhspan(vmin_lim, vmax_lim, color="#2e9e5b", alpha=0.10)
         self.ax.axhline(vmin_lim, color="#d6453d", lw=0.8, ls="--", alpha=0.8)
@@ -55,7 +61,7 @@ class PlotCanvas(FigureCanvasQTAgg):
 
     def vuf_profile(self, dist, vuf, limit=2.0):
         """Scatter of %VUF vs distance, with the planning limit line."""
-        self.ax.clear()
+        self._new_axes()
         xs = [dist.get(b, 0.0) for b in vuf]
         ys = [vuf[b] for b in vuf]
         self.ax.axhline(limit, color="#d6453d", lw=0.9, ls="--", alpha=0.85,
@@ -65,6 +71,70 @@ class PlotCanvas(FigureCanvasQTAgg):
         self.ax.legend(fontsize=8, facecolor=PANEL, edgecolor=GRID, labelcolor=FG)
         self._style("Distance from source (km)", "VUF (%)",
                     "Voltage unbalance profile")
+        self.draw()
+
+    def phasor_diagram(self, bus, vpu, ang):
+        """Three-phase voltage phasors at `bus` drawn from the origin (p.u. length,
+        angle = voltage angle). A balanced bus shows three equal arrows ~120°
+        apart; unbalance shows as unequal lengths or off-120° angles."""
+        import math
+        ax = self._new_axes()
+        phs = vpu.get(bus, {})
+        angs = ang.get(bus, {})
+        # reference unit circle
+        th = [i * math.pi / 180 for i in range(361)]
+        ax.plot([math.cos(t) for t in th], [math.sin(t) for t in th],
+                color=GRID, lw=0.8, alpha=0.7)
+        mx = 1.0
+        for ph in (1, 2, 3):
+            v = phs.get(ph)
+            if v is None:
+                continue
+            a = math.radians(angs.get(ph, 0.0))
+            re, im = v * math.cos(a), v * math.sin(a)
+            mx = max(mx, v)
+            ax.annotate("", xy=(re, im), xytext=(0, 0),
+                        arrowprops=dict(arrowstyle="-|>", color=PHASE_COLOR[ph], lw=2.2))
+            ax.text(re * 1.08, im * 1.08, f"{PHASE_NAME[ph]}  {v:.3f}∠{angs.get(ph,0):+.1f}°",
+                    color=PHASE_COLOR[ph], fontsize=8,
+                    ha="left" if re >= 0 else "right", va="center")
+        lim = mx * 1.25
+        ax.set_xlim(-lim, lim); ax.set_ylim(-lim, lim)
+        ax.set_aspect("equal")
+        ax.axhline(0, color=GRID, lw=0.5, alpha=0.5); ax.axvline(0, color=GRID, lw=0.5, alpha=0.5)
+        self._style("Real (p.u.)", "Imag (p.u.)", f"Voltage phasors — bus {bus}")
+        self.draw()
+
+    def voltage_heatmap(self, coords, vpu, edges=None):
+        """Network heat-map: buses at their (x,y) coordinates coloured by minimum
+        phase voltage on a continuous scale, with a colorbar; lines drawn faintly
+        for context."""
+        ax = self._new_axes()
+        if not coords:
+            ax.text(0.5, 0.5, "no bus coordinates", color=FG, ha="center",
+                    transform=ax.transAxes)
+            self._style("", "", "Voltage heat-map"); self.draw(); return
+        if edges:
+            for b1, b2 in edges:
+                if b1 in coords and b2 in coords:
+                    ax.plot([coords[b1][0], coords[b2][0]],
+                            [coords[b1][1], coords[b2][1]],
+                            color=GRID, lw=1.0, alpha=0.6, zorder=1)
+        xs, ys, vs, names = [], [], [], []
+        for b, (x, y) in coords.items():
+            vmin = min(vpu.get(b, {}).values(), default=None)
+            if vmin is not None:
+                xs.append(x); ys.append(y); vs.append(vmin); names.append(b)
+        sc = ax.scatter(xs, ys, c=vs, cmap="RdYlGn", s=60, zorder=3,
+                        edgecolors="#0b0e17", linewidths=0.5,
+                        vmin=min(vs + [0.95]), vmax=max(vs + [1.05]))
+        cb = self.fig.colorbar(sc, ax=ax, fraction=0.045, pad=0.03)
+        cb.set_label("Voltage (p.u.)", color=FG, fontsize=9)
+        cb.ax.tick_params(colors=FG, labelsize=8)
+        cb.outline.set_edgecolor(GRID)
+        ax.set_aspect("equal")
+        ax.tick_params(left=False, bottom=False, labelleft=False, labelbottom=False)
+        self._style("", "", "Voltage heat-map")
         self.draw()
 
     def save(self, path):
