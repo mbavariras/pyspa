@@ -86,6 +86,17 @@ reduction). Then set a **`Lines`** row's **`geometry`** column to the geometry
 name (leave `r1/x1/...` blank) and the impedance is computed from the geometry.
 Validated to match hand-computed Carson's equations.
 
+### `Profiles` (optional) — QSTS daily shapes
+Daily time-series profiles the feeder carries, used automatically by the QSTS run.
+One row per time step:
+| type | value | [step_h] |
+|------|-------|----------|
+
+`type` is `load` (rows in order form the load multiplier curve) or `pv` (the
+PV-irradiance curve). `step_h` sets the step length (default 24 h ÷ number of load
+rows). An imported feeder with this sheet runs QSTS on its own curves; without it,
+built-in defaults are used.
+
 ### `DER` (optional)
 | name | bus | kw | [pf=1] | [phases=3] | [nodes] | [control] |
 |------|-----|----|--------|-----------|---------|-----------|
