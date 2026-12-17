@@ -84,7 +84,7 @@ a purpose-built **PySide6** interface. See [Architecture](#architecture).
 
 ## Validated
 
-PySPA ships with a **pytest validation harness** (83 tests) that checks the
+PySPA ships with a **pytest validation harness** (84 tests) that checks the
 physics, not just that the code runs:
 
 - Phase-domain fault formulas (3φ/SLG/LL/DLG) agree with OpenDSS explicit faults to
@@ -98,7 +98,7 @@ physics, not just that the code runs:
 
 ```bash
 cd pyspa_validation
-python -m pytest        # 83 passing
+python -m pytest        # 84 passing
 ```
 
 ## Install & run

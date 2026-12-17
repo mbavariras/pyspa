@@ -18,6 +18,7 @@ class Feeder:
         self.converged: bool = False
         self.edits: list[str] = []          # OpenDSS Edit commands applied since load
         self.proposed_coords: dict = {}     # new-bus name -> (x, y) for the schematic
+        self.qsts_profiles: dict | None = None  # daily load/PV shapes carried by import
 
     # ---- lifecycle -------------------------------------------------------
     def load(self, dss_path: str) -> "Feeder":
@@ -29,6 +30,7 @@ class Feeder:
         self.name = dss.Circuit.Name()
         self.edits = []
         self.proposed_coords = {}
+        self.qsts_profiles = None
         return self
 
     def edit(self, cmd: str):
@@ -339,7 +341,18 @@ class Feeder:
         Returns per-step rows (hour, Vmin, Vmax, losses, head_kw, pv_kw, violation)
         plus a summary: peak head, head energy (kWh), min/max voltage over the day,
         and the hours spent outside the voltage band. Respects applied
-        edits/proposals; restores the base case (snapshot) afterwards."""
+        edits/proposals; restores the base case (snapshot) afterwards.
+
+        When no shapes are passed and the feeder was imported with profiles (a
+        Profiles sheet), those carried profiles are used; otherwise built-in
+        default daily shapes."""
+        prof = self.qsts_profiles or {}
+        if load_shape is None and prof.get("load_shape"):
+            load_shape = prof["load_shape"]
+            if pv_shape is None:
+                pv_shape = prof.get("pv_shape")
+            if step_h == 1.0 and prof.get("step_h"):
+                step_h = prof["step_h"]
         load_shape = list(load_shape or self.DEFAULT_LOAD_SHAPE)
         pv_shape = list(pv_shape or self.DEFAULT_PV_SHAPE)
         n = len(load_shape)

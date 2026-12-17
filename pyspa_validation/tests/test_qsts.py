@@ -122,3 +122,32 @@ def test_read_profiles_csv():
     r = f.run_qsts(load_shape=prof["load_shape"], pv_shape=prof["pv_shape"],
                    step_h=prof["step_h"])
     assert len(r["rows"]) == 48 and abs(r["horizon_h"] - 24.0) < 1e-6
+
+
+def test_imported_feeder_profiles_drive_qsts():
+    """A feeder imported with a Profiles sheet carries its load/PV shapes; run_qsts
+    with no arguments uses them, and explicit shapes still override."""
+    io_fp = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__)))), "pyspa", "io_import.py")
+    import sys
+    pyspa_dir = os.path.dirname(io_fp)
+    if pyspa_dir not in sys.path:
+        sys.path.insert(0, pyspa_dir)
+    spec = importlib.util.spec_from_file_location("appio_qprof", io_fp)
+    io = importlib.util.module_from_spec(spec); spec.loader.exec_module(io)
+    import openpyxl
+    d = tempfile.mkdtemp(); xl = os.path.join(d, "f.xlsx"); wb = openpyxl.Workbook()
+    s = wb.active; s.title = "Source"; s.append(["bus", "kv", "mvasc3"]); s.append(["src", 11, 500])
+    L = wb.create_sheet("Lines"); L.append(["name", "bus1", "bus2", "length", "units", "r1", "x1"])
+    L.append(["l1", "src", "end", 5, "km", 0.3, 0.35])
+    Ld = wb.create_sheet("Loads"); Ld.append(["name", "bus", "kw", "kvar"]); Ld.append(["ld", "end", 600, 200])
+    P = wb.create_sheet("Profiles"); P.append(["type", "value", "step_h"])
+    for v in [0.5, 0.6, 0.8, 1.0, 0.9, 0.7, 0.8, 1.0, 0.95, 0.75, 0.6, 0.5]:
+        P.append(["load", v, 2.0])
+    wb.save(xl)
+    f = io.import_feeder(xl); f.solve()
+    assert f.qsts_profiles is not None and len(f.qsts_profiles["load_shape"]) == 12
+    r = f.run_qsts()                              # no args -> carried profiles
+    assert len(r["rows"]) == 12 and abs(r["horizon_h"] - 24.0) < 1e-6
+    r2 = f.run_qsts(load_shape=[0.8] * 24, step_h=1.0)   # explicit override
+    assert len(r2["rows"]) == 24

@@ -196,6 +196,20 @@ def _spec_from_tables(name: str, tables: dict) -> dict:
     transformers = [_norm_transformer(r) for r in t("transformers") if _str(r.get("name"))]
     regulators = [_norm_regulator(r) for r in t("regulators") if _str(r.get("name"))]
     ders = [_norm_der(r) for r in t("der") if _str(r.get("name"))]
+    # QSTS profiles (long format): rows with type 'load' / 'pv' in time order
+    prof_load, prof_pv, prof_step = [], [], None
+    for r in t("profiles"):
+        typ = _str(r.get("type")).lower()
+        if typ == "load":
+            prof_load.append(_num(r.get("value")))
+        elif typ in ("pv", "solar"):
+            prof_pv.append(_num(r.get("value")))
+        if prof_step is None and _num(r.get("step_h")) > 0:
+            prof_step = _num(r.get("step_h"))
+    profiles = None
+    if len(prof_load) >= 2:
+        profiles = {"load_shape": prof_load, "pv_shape": (prof_pv or None),
+                    "step_h": prof_step or (24.0 / len(prof_load))}
     conductors = [_norm_conductor(r) for r in t("conductors") if _str(r.get("name"))]
     # geometry: multiple rows per geometry name, one per conductor position
     import collections
@@ -230,13 +244,13 @@ def _spec_from_tables(name: str, tables: dict) -> dict:
     name = "".join(c if c.isalnum() else "_" for c in name) or "imported"
     return {"name": name, "source": source, "lines": lines, "loads": loads,
             "transformers": transformers, "regulators": regulators, "ders": ders,
-            "conductors": conductors, "geometry": geometry,
+            "conductors": conductors, "geometry": geometry, "profiles": profiles,
             "coords": coords, "bus_kv": bus_kv, "ratings": ratings}
 
 
 # ---- format readers (each produces the same spec) ---------------------------
 _TABLES = ("source", "lines", "loads", "transformers", "regulators", "der",
-           "conductors", "geometry", "buses", "ratings")
+           "conductors", "geometry", "profiles", "buses", "ratings")
 
 
 def read_excel_feeder(path: str) -> dict:
@@ -495,7 +509,9 @@ def import_feeder(path: str, out_dss: str = None) -> Feeder:
         else:
             out_dss = os.path.splitext(base)[0] + ".dss"
     spec_to_dss(spec, out_dss)
-    return Feeder().load(out_dss)
+    feeder = Feeder().load(out_dss)
+    feeder.qsts_profiles = spec.get("profiles")   # carried into run_qsts()
+    return feeder
 
 
 def import_excel_feeder(xlsx_path: str, out_dss: str = None) -> Feeder:
@@ -585,6 +601,12 @@ def write_excel_template(path: str) -> str:
     co.append(["name", "gmr", "gmr_units", "rac", "rac_units", "diam", "diam_units", "normamps"])
     ge = wb.create_sheet("Geometry")
     ge.append(["name", "conductor", "phase", "x", "height", "units"])
+
+    # Profiles sheet (headers only): daily QSTS shapes. One row per time step;
+    # type='load' rows (in order) form the load multiplier curve, type='pv' rows
+    # the PV-irradiance curve. step_h sets the step length (default 24h / n steps).
+    pr = wb.create_sheet("Profiles")
+    pr.append(["type", "value", "step_h"])
 
     wb.save(path)
     return path

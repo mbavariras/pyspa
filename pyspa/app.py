@@ -590,8 +590,12 @@ class MainWindow(QtWidgets.QMainWindow):
         r["_source"] = source
         self._refresh_results()
         self._last_qsts = r
-        shapes = (f"profiles: {r['_source']}" if r.get("_source")
-                  else "default load" + (" + PV irradiance" if r['has_pv'] else "") + " shapes")
+        if r.get("_source"):
+            shapes = f"profiles: {r['_source']}"
+        elif load_shape is None and getattr(self.feeder, "qsts_profiles", None):
+            shapes = "feeder's imported profiles"
+        else:
+            shapes = "default load" + (" + PV irradiance" if r['has_pv'] else "") + " shapes"
         L = ["QSTS — TIME-SERIES", "=" * 52,
              f"horizon: {len(r['rows'])} steps @ {r['step_h']}h = {r['horizon_h']:.1f} h   ({shapes})",
              f"peak head demand : {r['peak_head_kw']:.0f} kW   "
