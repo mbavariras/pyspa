@@ -89,6 +89,7 @@ def _norm_line(r: dict) -> dict:
         "name": _str(r.get("name")), "bus1": _str(r.get("bus1")),
         "bus2": _str(r.get("bus2")), "phases": ph, "nodes": _nodes(r, ph),
         "length": _num(r.get("length"), 1.0), "units": _str(r.get("units"), "m"),
+        "geometry": _str(r.get("geometry")),      # if set, impedance comes from it
         "r1": _num(r.get("r1")), "x1": _num(r.get("x1")),
         "r0": _num(r.get("r0"), _num(r.get("r1"))),
         "x0": _num(r.get("x0"), _num(r.get("x1"))),
@@ -153,6 +154,18 @@ def _norm_regulator(r: dict) -> dict:
     }
 
 
+def _norm_conductor(r: dict) -> dict:
+    """A conductor (OpenDSS WireData): GMR, AC resistance and diameter with units.
+    Defaults match common overhead practice (GMR ft, Rac per mile, diam inches)."""
+    return {
+        "name": _str(r.get("name")),
+        "gmr": _num(r.get("gmr")), "gmr_units": _str(r.get("gmr_units"), "ft"),
+        "rac": _num(r.get("rac")), "rac_units": _str(r.get("rac_units"), "mi"),
+        "diam": _num(r.get("diam")), "diam_units": _str(r.get("diam_units"), "in"),
+        "normamps": _num(r.get("normamps"), 0.0),
+    }
+
+
 def _norm_der(r: dict) -> dict:
     """A distributed-energy / PV inverter (rooftop solar etc.). control is one of
     '', 'voltvar', 'voltwatt', 'vv_vw' (IEEE 1547-2018 smart-inverter modes)."""
@@ -183,6 +196,20 @@ def _spec_from_tables(name: str, tables: dict) -> dict:
     transformers = [_norm_transformer(r) for r in t("transformers") if _str(r.get("name"))]
     regulators = [_norm_regulator(r) for r in t("regulators") if _str(r.get("name"))]
     ders = [_norm_der(r) for r in t("der") if _str(r.get("name"))]
+    conductors = [_norm_conductor(r) for r in t("conductors") if _str(r.get("name"))]
+    # geometry: multiple rows per geometry name, one per conductor position
+    import collections
+    geometry = collections.OrderedDict()
+    for r in t("geometry"):
+        gname = _str(r.get("name"))
+        if not gname or not _str(r.get("conductor")):
+            continue
+        geometry.setdefault(gname, []).append({
+            "conductor": _str(r.get("conductor")),
+            "phase": int(_num(r.get("phase"), 0)),      # 0 = sequential / neutral
+            "x": _num(r.get("x")), "height": _num(r.get("height"), _num(r.get("h"))),
+            "units": _str(r.get("units"), "ft"),
+        })
 
     coords, bus_kv = {}, {}
     for r in t("buses"):
@@ -203,11 +230,13 @@ def _spec_from_tables(name: str, tables: dict) -> dict:
     name = "".join(c if c.isalnum() else "_" for c in name) or "imported"
     return {"name": name, "source": source, "lines": lines, "loads": loads,
             "transformers": transformers, "regulators": regulators, "ders": ders,
+            "conductors": conductors, "geometry": geometry,
             "coords": coords, "bus_kv": bus_kv, "ratings": ratings}
 
 
 # ---- format readers (each produces the same spec) ---------------------------
-_TABLES = ("source", "lines", "loads", "transformers", "regulators", "der", "buses", "ratings")
+_TABLES = ("source", "lines", "loads", "transformers", "regulators", "der",
+           "conductors", "geometry", "buses", "ratings")
 
 
 def read_excel_feeder(path: str) -> dict:
@@ -327,11 +356,31 @@ def spec_to_dss(spec: dict, dss_path: str) -> str:
                      else f" mvasc1={src['mvasc3']}")
         cmds[-1] += f" x1r1={src['x1r1']} x0r0={src['x0r0']}"
 
+    # conductors (WireData) and line geometries (LineGeometry) — OpenDSS then
+    # computes the R/X/C matrices from the physical arrangement (Carson's eqns)
+    for w in spec.get("conductors", []):
+        c = (f"New WireData.{w['name']} GMRac={w['gmr']} GMRunits={w['gmr_units']} "
+             f"Rac={w['rac']} Runits={w['rac_units']} "
+             f"Diam={w['diam']} Radunits={w['diam_units']}")
+        if w["normamps"] > 0:
+            c += f" normamps={w['normamps']}"
+        cmds.append(c)
+    for gname, conds in spec.get("geometry", {}).items():
+        nph = sum(1 for cc in conds if cc["phase"] != 0) or len(conds)
+        cmds.append(f"New LineGeometry.{gname} nconds={len(conds)} nphases={nph} reduce=y")
+        for i, cc in enumerate(conds, start=1):
+            cmds.append(f"~ cond={i} wire={cc['conductor']} "
+                        f"x={cc['x']} h={cc['height']} units={cc['units']}")
+
     for ln in spec["lines"]:
-        c = (f"New Line.{ln['name']} bus1={ln['bus1']}.{ln['nodes']} "
-             f"bus2={ln['bus2']}.{ln['nodes']} phases={ln['phases']} "
-             f"r1={ln['r1']} x1={ln['x1']} r0={ln['r0']} x0={ln['x0']} "
-             f"c1={ln['c1']} c0={ln['c0']} length={ln['length']} units={ln['units']}")
+        head = (f"New Line.{ln['name']} bus1={ln['bus1']}.{ln['nodes']} "
+                f"bus2={ln['bus2']}.{ln['nodes']} phases={ln['phases']} ")
+        if ln.get("geometry"):
+            c = head + f"geometry={ln['geometry']} length={ln['length']} units={ln['units']}"
+        else:
+            c = head + (f"r1={ln['r1']} x1={ln['x1']} r0={ln['r0']} x0={ln['x0']} "
+                        f"c1={ln['c1']} c0={ln['c0']} "
+                        f"length={ln['length']} units={ln['units']}")
         if ln["normamps"] > 0:
             c += f" normamps={ln['normamps']}"
             c += f" emergamps={ln['emergamps'] or ln['normamps'] * 1.25}"
@@ -503,6 +552,14 @@ def write_excel_template(path: str) -> str:
     # control is blank (fixed pf) or voltvar / voltwatt / vv_vw (smart inverter).
     de = wb.create_sheet("DER")
     de.append(["name", "bus", "kw", "pf", "phases", "nodes", "control"])
+
+    # Conductors + Geometry: headers only. Define a conductor (WireData) and a
+    # tower/pole arrangement (LineGeometry), then set a Lines row's `geometry`
+    # column to that geometry name — OpenDSS computes the impedance from it.
+    co = wb.create_sheet("Conductors")
+    co.append(["name", "gmr", "gmr_units", "rac", "rac_units", "diam", "diam_units", "normamps"])
+    ge = wb.create_sheet("Geometry")
+    ge.append(["name", "conductor", "phase", "x", "height", "units"])
 
     wb.save(path)
     return path

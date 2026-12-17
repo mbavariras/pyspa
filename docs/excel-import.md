@@ -68,6 +68,24 @@ both sides). `ptratio` defaults to the monitored winding's line-to-neutral volta
 over 120 V, so normally you only set `vreg` and `band`. The tap moves during the
 solve to hold the set point (up to its ±16 step limit).
 
+### `Conductors` + `Geometry` (optional) — impedance from line geometry
+Instead of giving a line's impedance inline, you can define conductors and a tower
+arrangement and let OpenDSS compute the R/X/C matrices (modified Carson's
+equations).
+
+`Conductors` (one row per conductor type):
+| name | gmr | [gmr_units=ft] | rac | [rac_units=mi] | diam | [diam_units=in] | [normamps] |
+|------|-----|----------------|-----|----------------|------|-----------------|------------|
+
+`Geometry` (one row per conductor position; rows sharing a `name` form one tower):
+| name | conductor | [phase] | x | height | [units=ft] |
+|------|-----------|---------|---|--------|------------|
+
+`phase` is 1/2/3 for phase conductors (0 or blank = a neutral, folded in by Kron
+reduction). Then set a **`Lines`** row's **`geometry`** column to the geometry
+name (leave `r1/x1/...` blank) and the impedance is computed from the geometry.
+Validated to match hand-computed Carson's equations.
+
 ### `DER` (optional)
 | name | bus | kw | [pf=1] | [phases=3] | [nodes] | [control] |
 |------|-----|----|--------|-----------|---------|-----------|

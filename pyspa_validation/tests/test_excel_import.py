@@ -294,3 +294,44 @@ def test_der_sheet_imports_pv_and_control():
     fc = io.import_feeder(build("voltvar")); fc.solve()
     v_ctrl = max(fc.bus_voltages_pu()["end"].values())
     assert v_ctrl < v_with - 1e-3, "voltvar control should mitigate the rise"
+
+
+def test_line_geometry_impedance_matches_carson():
+    """A line built from conductor + geometry must have an impedance that matches
+    hand-computed modified Carson's equations (validates the geometry path)."""
+    io = _io()
+    import openpyxl, math
+    import numpy as np
+    import opendssdirect as dss
+    d = tempfile.mkdtemp(); xl = os.path.join(d, "geo.xlsx"); wb = openpyxl.Workbook()
+    s = wb.active; s.title = "Source"; s.append(["bus", "kv", "mvasc3"]); s.append(["src", 11, 500])
+    C = wb.create_sheet("Conductors")
+    C.append(["name", "gmr", "gmr_units", "rac", "rac_units", "diam", "diam_units", "normamps"])
+    C.append(["acsr", 0.0244, "ft", 0.306, "mi", 0.721, "in", 400])
+    G = wb.create_sheet("Geometry"); G.append(["name", "conductor", "phase", "x", "height", "units"])
+    for ph, x in [(1, -1.0), (2, 0.0), (3, 1.0)]:
+        G.append(["geo", "acsr", ph, x, 29, "ft"])
+    Lg = wb.create_sheet("Lines"); Lg.append(["name", "bus1", "bus2", "geometry", "length", "units"])
+    Lg.append(["l1", "src", "end", "geo", 1, "mi"])
+    Ld = wb.create_sheet("Loads"); Ld.append(["name", "bus", "kw", "kvar"]); Ld.append(["ld", "end", 300, 100])
+    wb.save(xl)
+    f = io.import_feeder(xl); assert f.solve()
+
+    dss.Lines.Name("l1"); n = dss.Lines.Phases()
+    rm, xm = dss.Lines.RMatrix(), dss.Lines.XMatrix()
+    Z = np.array([[complex(rm[i * n + j], xm[i * n + j]) for j in range(n)] for i in range(n)])
+    a = np.exp(2j * math.pi / 3); A = np.array([[1, 1, 1], [1, a * a, a], [1, a, a * a]])
+    Z1 = (np.linalg.inv(A) @ Z @ A)[1, 1]
+
+    GMR, Rac = 0.0244, 0.306
+    pos = {1: (-1.0, 29), 2: (0.0, 29), 3: (1.0, 29)}
+    dd = lambda i, j: math.hypot(pos[i][0] - pos[j][0], pos[i][1] - pos[j][1])
+    zii = complex(Rac + 0.0953, 0.12134 * (math.log(1 / GMR) + 7.93402))
+    zij = lambda x: complex(0.0953, 0.12134 * (math.log(1 / x) + 7.93402))
+    Zc = np.array([[zii if i == j else zij(dd(i, j)) for j in (1, 2, 3)] for i in (1, 2, 3)])
+    Z1c = (np.linalg.inv(A) @ Zc @ A)[1, 1]
+
+    assert abs(Z1.real - Z1c.real) < 0.02, f"R1 {Z1.real:.4f} vs Carson {Z1c.real:.4f}"
+    assert abs(Z1.imag - Z1c.imag) < 0.02, f"X1 {Z1.imag:.4f} vs Carson {Z1c.imag:.4f}"
+    # and the conductor's rating flows through to the line
+    assert abs(dss.Lines.NormAmps() - 400) < 1e-6
