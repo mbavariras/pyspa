@@ -202,6 +202,7 @@ class MainWindow(QtWidgets.QMainWindow):
         act("Reliability indices (SAIFI/SAIDI)…", self.run_reliability, am)
         act("Harmonic penetration (voltage THD)…", self.run_harmonics, am)
         act("Protection coordination…", self.run_protection, am)
+        act("Arc-flash incident energy…", self.run_arcflash, am)
         act("About", self._about, hm)
 
     # ---- workflow -------------------------------------------------------
@@ -693,6 +694,57 @@ class MainWindow(QtWidgets.QMainWindow):
         self._show_scenario("\n".join(L))
         self._log(f"reliability: SAIFI={r['saifi']:.3f}, SAIDI={r['saidi']:.3f}, "
                   f"CAIDI={r['caidi']:.2f}h")
+
+    def run_arcflash(self):
+        if not self.solved:
+            self._log("! solve the power flow first"); return
+        bus = self.fault_bus.currentText()
+        if not bus:
+            self._log("! pick a fault bus in the Fault Study tab"); return
+        equip, ok = QtWidgets.QInputDialog.getItem(
+            self, "Arc-flash (IEEE 1584)", "Equipment class:",
+            ["mv_switchgear", "mv_openair", "lv_switchgear", "lv_panel", "cable"],
+            0, False)
+        if not ok:
+            return
+        tclr, ok2 = QtWidgets.QInputDialog.getDouble(
+            self, "Arc-flash (IEEE 1584)", "Protection clearing (arcing) time (s):",
+            value=0.20, min=0.001, max=10.0, decimals=3)
+        if not ok2:
+            return
+        kv, ok3 = QtWidgets.QInputDialog.getDouble(
+            self, "Arc-flash (IEEE 1584)", "System voltage (kV, line-to-line):",
+            value=11.0, min=0.1, max=15.0, decimals=3)
+        if not ok3:
+            return
+        self._log(f"computing bolted fault current at {bus} …")
+        saved = list(self.feeder.edits)
+        fr = faults.fault_study(bus, master_path=self.path, edits=saved)
+        self.feeder.load(self.path); self.feeder.edits = saved
+        self.feeder.reapply_edits(); self.feeder.solve()
+        if not fr.get("ok"):
+            self._log(f"! fault current unavailable at {bus}: {fr.get('note')}"); return
+        r = self.feeder.arc_flash(bolted_ka=fr["i3ph_ka"], voltage_kv=kv,
+                                  clearing_s=tclr, equipment=equip)
+        if not r.get("ok"):
+            self._log(f"! {r.get('note')}"); return
+        afb_m = r["arc_flash_boundary_mm"] / 1000.0
+        L = ["ARC-FLASH INCIDENT ENERGY  (IEEE 1584-2002)", "=" * 56,
+             f"bus {bus}:  bolted {r['bolted_ka']:.2f} kA   arcing {r['arcing_ka']:.2f} kA   "
+             f"{r['voltage_kv']:g} kV",
+             f"equipment: {r['equipment']}  (gap {r['gap_mm']:g} mm, x={r['x']:g}, "
+             f"working dist {r['working_dist_mm']:g} mm)",
+             f"clearing time: {r['clearing_s']:.3f} s   "
+             f"{'grounded' if r['grounded'] else 'ungrounded'}, {r['config']} electrodes", "",
+             f">> incident energy = {r['incident_cal']:.2f} cal/cm²  "
+             f"({r['incident_j']:.2f} J/cm²)",
+             f">> arc-flash boundary = {r['arc_flash_boundary_mm']:.0f} mm  ({afb_m:.2f} m)",
+             f">> PPE category: {r['ppe_category']}"]
+        if r["incident_cal"] > 40:
+            L.append("   WARNING: energy above 40 cal/cm² — no PPE rated; de-energize to work.")
+        self._show_scenario("\n".join(L))
+        self._log(f"arc-flash @ {bus}: {r['incident_cal']:.2f} cal/cm², "
+                  f"AFB {afb_m:.2f} m, {r['ppe_category']}")
 
     def run_protection(self):
         if not self.solved:

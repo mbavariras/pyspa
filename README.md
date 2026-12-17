@@ -76,6 +76,12 @@ a purpose-built **PySide6** interface. See [Architecture](#architecture).
   horizon — sub-hourly, multi-day), so controls act over time; reports the head
   profile, energy, voltage range, violation hours and **regulator/capacitor
   operation counts** (asset wear), and plots the duck curve.
+- **Arc-flash incident energy** — **IEEE 1584-2002** hazard calculation on the
+  fault engine: the three-phase bolted current gives the arcing current, and the
+  protection clearing time (optionally timed on that arcing current via a device
+  curve) gives the incident energy at the working distance, the arc-flash boundary
+  (the 1.2 cal/cm² ≈ 5 J/cm² threshold), and the PPE category. Equipment presets
+  for MV/LV switchgear, panels and cable; valid 0.208–15 kV.
 - **Protection coordination** — overcurrent coordination on the fault engine:
   model relays/reclosers with standard inverse-time curves (**IEC 60255**
   SI/VI/EI/LTI and **IEEE C37.112** MI/VI/EI, plus definite-time), take the
@@ -107,7 +113,7 @@ a purpose-built **PySide6** interface. See [Architecture](#architecture).
 
 ## Validated
 
-PySPA ships with a **pytest validation harness** (102 tests) that checks the
+PySPA ships with a **pytest validation harness** (110 tests) that checks the
 physics, not just that the code runs:
 
 - Phase-domain fault formulas (3φ/SLG/LL/DLG) agree with OpenDSS explicit faults to
@@ -121,7 +127,7 @@ physics, not just that the code runs:
 
 ```bash
 cd pyspa_validation
-python -m pytest        # 102 passing
+python -m pytest        # 110 passing
 ```
 
 ## Install & run

@@ -879,6 +879,90 @@ class Feeder:
                 "n_miscoordinated": sum(1 for p in pairs if not p["coordinated"]),
                 "underrated_devices": duty}
 
+    # ---- arc-flash incident energy (IEEE 1584-2002) ---------------------
+    # Equipment presets -> (gap mm, distance exponent x, working distance mm).
+    # From IEEE 1584-2002 Table 1/2 (typical values by equipment and voltage).
+    _ARC_EQUIP = {
+        "mv_switchgear": (153.0, 0.973, 910.0),      # 5-15 kV metal-clad
+        "mv_openair":    (153.0, 2.000, 910.0),
+        "lv_switchgear": (32.0, 1.473, 610.0),       # 0.208-1 kV
+        "lv_panel":      (25.0, 1.641, 455.0),       # MCC / panelboard
+        "cable":         (13.0, 2.000, 455.0),
+    }
+
+    @classmethod
+    def arc_flash(cls, bolted_ka, voltage_kv, clearing_s=None, device=None,
+                  equipment="mv_switchgear", gap_mm=None, x=None,
+                  working_dist_mm=None, config="box", grounded=True):
+        """Arc-flash incident energy by IEEE 1584-2002.
+
+        `bolted_ka` is the three-phase bolted fault current (from the IEC 60909
+        study); `voltage_kv` the system voltage. The arcing current Ia is reduced
+        from the bolted value by the standard's empirical fit. The arcing time is
+        `clearing_s` if given, else computed from a `device` dict
+        {curve, pickup, tds} evaluated at Ia (so the protective device is timed on
+        the actual arcing current, not the bolted current).
+
+        Returns the arcing current, the incident energy at the working distance
+        (cal/cm^2 and J/cm^2), the arc-flash boundary (the distance at which the
+        energy falls to 5 J/cm^2 ~ 1.2 cal/cm^2), and the PPE category band.
+        Valid for 0.208-15 kV; a box (enclosed) or open-air electrode layout and
+        grounded/ungrounded system are selected by `config`/`grounded`."""
+        import math
+        g0, x0, d0 = cls._ARC_EQUIP.get(equipment, cls._ARC_EQUIP["mv_switchgear"])
+        G = gap_mm if gap_mm is not None else g0
+        X = x if x is not None else x0
+        D = working_dist_mm if working_dist_mm is not None else d0
+        box = config.lower() == "box"
+
+        # arcing current (kA)
+        lg_ibf = math.log10(bolted_ka)
+        if voltage_kv < 1.0:
+            K = -0.097 if box else -0.153
+            lg_ia = (K + 0.662 * lg_ibf + 0.0966 * voltage_kv + 0.000526 * G
+                     + 0.5588 * voltage_kv * lg_ibf - 0.00304 * G * lg_ibf)
+        else:
+            lg_ia = 0.00402 + 0.983 * lg_ibf
+        ia = min(10 ** lg_ia, bolted_ka)                 # capped at 1.0 pu (per 1584)
+
+        # arcing time
+        if clearing_s is None:
+            if not device:
+                raise ValueError("provide clearing_s or a device for arcing time")
+            clearing_s = cls.relay_operating_time(
+                device["curve"], ia * 1000.0, device["pickup"], device["tds"])
+        if clearing_s == float("inf"):
+            return {"ok": False, "note": "device does not trip at the arcing current",
+                    "arcing_ka": ia}
+
+        # normalized then actual incident energy
+        K1 = -0.555 if box else -0.792
+        K2 = -0.113 if grounded else 0.0
+        en = 10 ** (K1 + K2 + 1.081 * math.log10(ia) + 0.0011 * G)
+        cf = 1.0 if voltage_kv > 1.0 else 1.5
+        e_cal = cf * en * (clearing_s / 0.2) * (610.0 / D) ** X
+        e_j = 4.184 * e_cal
+        afb = 610.0 * (4.184 * cf * en * (clearing_s / 0.2) / 5.0) ** (1.0 / X)
+
+        if e_cal <= 1.2:
+            cat = "below AFB threshold"
+        elif e_cal <= 4:
+            cat = "CAT 1"
+        elif e_cal <= 8:
+            cat = "CAT 2"
+        elif e_cal <= 25:
+            cat = "CAT 3"
+        elif e_cal <= 40:
+            cat = "CAT 4"
+        else:
+            cat = ">40 cal/cm2 — de-energize"
+        return {"ok": True, "bolted_ka": bolted_ka, "voltage_kv": voltage_kv,
+                "arcing_ka": ia, "clearing_s": clearing_s, "gap_mm": G,
+                "x": X, "working_dist_mm": D, "config": config,
+                "grounded": grounded, "equipment": equipment,
+                "incident_cal": e_cal, "incident_j": e_j,
+                "arc_flash_boundary_mm": afb, "ppe_category": cat}
+
     def _line_rated(self):
         i = dss.Lines.First()
         while i:
