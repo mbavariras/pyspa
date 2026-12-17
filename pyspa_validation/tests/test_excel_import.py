@@ -152,3 +152,61 @@ def test_transformer_impedance_from_z_and_xr():
     t = io.read_excel_feeder(xl)["transformers"][0]
     assert abs(t["xhl"] - 8.0 * 5 / math.sqrt(26)) < 1e-6
     assert abs(t["loadloss"] - 8.0 / math.sqrt(26)) < 1e-6
+
+
+def test_json_and_csv_match_excel():
+    """The same feeder read from Excel, JSON and a CSV folder must produce an
+    identical OpenDSS model (shared normalisers, one spec)."""
+    io = _io()
+    import json, csv as csvmod
+    d = tempfile.mkdtemp()
+    xl = os.path.join(d, "f.xlsx"); io.write_excel_template(xl)
+    spec = io.read_excel_feeder(xl)
+    f_xl = io.import_feeder(xl); assert f_xl.solve()
+    v_xl = f_xl.bus_voltages_pu()
+
+    # JSON mirror
+    jd = {"name": "fj",
+          "source": {"bus": "src", "kv": 11.0, "pu": 1.0, "mvasc3": 200, "mvasc1": 150},
+          "lines": [{"name": l["name"], "bus1": l["bus1"], "bus2": l["bus2"],
+                     "phases": 3, "length": l["length"], "units": l["units"],
+                     "r1": l["r1"], "x1": l["x1"], "r0": l["r0"], "x0": l["x0"],
+                     "normamps": l["normamps"]} for l in spec["lines"]],
+          "loads": [{"name": l["name"], "bus": l["bus"], "phases": 3, "kv": 11.0,
+                     "kw": l["kw"], "kvar": l["kvar"]} for l in spec["loads"]]}
+    jp = os.path.join(d, "fj.json"); json.dump(jd, open(jp, "w"))
+    f_js = io.import_feeder(jp); assert f_js.solve()
+    v_js = f_js.bus_voltages_pu()
+
+    # CSV folder mirror
+    cd = os.path.join(d, "csvf"); os.makedirs(cd)
+    with open(os.path.join(cd, "source.csv"), "w", newline="") as fh:
+        w = csvmod.writer(fh); w.writerow(["bus", "kv", "pu", "mvasc3", "mvasc1"])
+        w.writerow(["src", 11.0, 1.0, 200, 150])
+    with open(os.path.join(cd, "lines.csv"), "w", newline="") as fh:
+        w = csvmod.writer(fh)
+        w.writerow(["name", "bus1", "bus2", "phases", "length", "units", "r1", "x1", "r0", "x0", "normamps"])
+        for l in spec["lines"]:
+            w.writerow([l["name"], l["bus1"], l["bus2"], 3, l["length"], l["units"],
+                        l["r1"], l["x1"], l["r0"], l["x0"], l["normamps"]])
+    with open(os.path.join(cd, "loads.csv"), "w", newline="") as fh:
+        w = csvmod.writer(fh); w.writerow(["name", "bus", "phases", "kv", "kw", "kvar"])
+        for l in spec["loads"]:
+            w.writerow([l["name"], l["bus"], 3, 11.0, l["kw"], l["kvar"]])
+    f_cs = io.import_feeder(cd); assert f_cs.solve()
+    v_cs = f_cs.bus_voltages_pu()
+
+    buses = set(v_xl) & set(v_js) & set(v_cs)
+    assert buses
+    dj = max(abs(v_xl[b][p] - v_js[b][p]) for b in buses for p in v_xl[b])
+    dc = max(abs(v_xl[b][p] - v_cs[b][p]) for b in buses for p in v_xl[b])
+    assert dj < 1e-9 and dc < 1e-9, f"JSON {dj:.2e} / CSV {dc:.2e}"
+
+
+def test_read_feeder_dispatch_and_bad_type():
+    io = _io()
+    d = tempfile.mkdtemp()
+    xl = os.path.join(d, "f.xlsx"); io.write_excel_template(xl)
+    assert io.read_feeder(xl)["source"]["kv"] == 11.0     # dispatches by extension
+    with pytest.raises(ValueError):
+        io.read_feeder(os.path.join(d, "feeder.dwg"))     # unsupported type

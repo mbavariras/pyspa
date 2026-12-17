@@ -176,7 +176,9 @@ class MainWindow(QtWidgets.QMainWindow):
         act("Open IEEE-13 sample", lambda: self.open_file(SAMPLE), fm, True)
         fm.addSeparator()
         im = fm.addMenu("Import")
-        act("Feeder from Excel…", self.import_excel_dialog, im)
+        act("Feeder from Excel…", lambda: self.import_feeder_dialog("excel"), im)
+        act("Feeder from JSON…", lambda: self.import_feeder_dialog("json"), im)
+        act("Feeder from CSV folder…", lambda: self.import_feeder_dialog("csv"), im)
         act("Conductor ratings from Excel…", self.import_ratings_dialog, im)
         act("Write Excel template…", self.write_template_dialog, im)
         fm.addSeparator()
@@ -202,16 +204,22 @@ class MainWindow(QtWidgets.QMainWindow):
         if p:
             self.open_file(p)
 
-    def import_excel_dialog(self):
-        p, _ = QtWidgets.QFileDialog.getOpenFileName(
-            self, "Import feeder from Excel", HERE, "Excel (*.xlsx)")
+    def import_feeder_dialog(self, kind="excel"):
+        if kind == "csv":
+            p = QtWidgets.QFileDialog.getExistingDirectory(
+                self, "Import feeder from CSV folder", HERE)
+        else:
+            flt = {"excel": "Excel (*.xlsx)", "json": "JSON (*.json)"}[kind]
+            p, _ = QtWidgets.QFileDialog.getOpenFileName(
+                self, f"Import feeder from {kind.upper()}", HERE, flt)
         if not p:
             return
         try:
-            feeder = _io().import_excel_feeder(p)   # transpiles to .dss next to it
+            feeder = _io().import_feeder(p)         # transpiles to a reusable .dss
         except Exception as e:  # noqa
-            self._log(f"! Excel import failed: {e}"); return
-        self._log(f"imported {os.path.basename(p)} → {os.path.basename(feeder.path)}")
+            self._log(f"! {kind} import failed: {e}"); return
+        self._log(f"imported {os.path.basename(os.path.normpath(p))} "
+                  f"→ {os.path.basename(feeder.path)}")
         self.open_file(feeder.path)                 # load the generated .dss normally
         self.solve()
 

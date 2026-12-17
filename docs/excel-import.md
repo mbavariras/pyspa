@@ -1,12 +1,22 @@
-# Importing feeders from Excel
+# Importing feeders (Excel, JSON, CSV)
 
-PySPA can read a feeder described in an `.xlsx` workbook and **transpile it to
+PySPA can read a feeder described in a structured file and **transpile it to
 OpenDSS**, so the imported network is an ordinary OpenDSS model: every analysis
 (power flow, faults, N-1, proposals) then works unchanged, and a reusable `.dss`
-file is written next to the workbook.
+file is written next to the source.
 
-Get a starting workbook from **File ▸ Import ▸ Write Excel template…**, then edit
-it. Import with **File ▸ Import ▸ Feeder from Excel…**.
+Three formats share the same schema (below) and produce an identical model:
+
+- **Excel** (`.xlsx`) — one workbook, one sheet per table. **File ▸ Import ▸
+  Feeder from Excel…**. Get a starting workbook from **File ▸ Import ▸ Write Excel
+  template…**.
+- **JSON** (`.json`) — one file; each table is an array of objects (`source` may
+  be a single object). **File ▸ Import ▸ Feeder from JSON…**.
+- **CSV** — a folder with one CSV per table (`source.csv`, `lines.csv`,
+  `loads.csv`, and optionally `transformers.csv`, `buses.csv`, `ratings.csv`);
+  column headers are the names below. **File ▸ Import ▸ Feeder from CSV folder…**.
+
+The column/field names, defaults and meanings are identical across all three.
 
 ## Sheets
 
