@@ -94,3 +94,61 @@ def test_ratings_overlay_updates_existing_feeder():
     assert "650632" in res["updated"] and "nosuch" in res["missing"]
     dss.Lines.Name("650632")
     assert abs(dss.Lines.NormAmps() - 600) < 1e-6
+
+
+def test_transformer_import_matches_handwritten_and_infers_lv_kv():
+    """A 2-voltage feeder (HV source -> substation transformer -> LV feeder) must
+    reproduce the hand-written OpenDSS model exactly, and LV loads must get the
+    correct base kV by propagation (not specified in the sheet)."""
+    io = _io()
+    import openpyxl
+    d = tempfile.mkdtemp(); xl = os.path.join(d, "tx.xlsx")
+    wb = openpyxl.Workbook()
+    s = wb.active; s.title = "Source"; s.append(["bus", "kv", "mvasc3", "mvasc1"]); s.append(["hv", 33.0, 500, 350])
+    T = wb.create_sheet("Transformers")
+    T.append(["name", "hv_bus", "lv_bus", "phases", "nodes", "kv_hv", "kv_lv",
+              "kva", "xhl_pct", "loadloss_pct", "conn_hv", "conn_lv"])
+    T.append(["sub", "hv", "head", 3, "1.2.3", 33.0, 11.0, 5000, 8.0, 0.6, "delta", "wye"])
+    L = wb.create_sheet("Lines")
+    L.append(["name", "bus1", "bus2", "phases", "nodes", "length", "units", "r1", "x1", "r0", "x0"])
+    L.append(["l1", "head", "b1", 3, "1.2.3", 1.0, "km", 0.164, 0.112, 0.46, 0.46])
+    Ld = wb.create_sheet("Loads")
+    Ld.append(["name", "bus", "phases", "nodes", "kw", "kvar"])
+    Ld.append(["ld1", "b1", 3, "1.2.3", 800, 300])     # no kv -> infer 11 kV LV base
+    wb.save(xl)
+
+    f = io.import_excel_feeder(xl); assert f.solve()
+    imp = f.bus_voltages_pu()
+    for c in ["Clear",
+              "New Circuit.ref bus1=hv basekv=33.0 pu=1.0 phases=3 mvasc3=500 mvasc1=350 x1r1=4 x0r0=3",
+              "New Transformer.sub phases=3 windings=2 xhl=8.0 %loadloss=0.6 "
+              "buses=(hv.1.2.3 head.1.2.3) conns=(delta wye) kvs=(33.0 11.0) kvas=(5000 5000)",
+              "New Line.l1 bus1=head.1.2.3 bus2=b1.1.2.3 phases=3 r1=0.164 x1=0.112 "
+              "r0=0.46 x0=0.46 c1=0 c0=0 length=1.0 units=km",
+              "New Load.ld1 bus1=b1.1.2.3 phases=3 conn=wye kv=11.0 kw=800 kvar=300 model=1",
+              "Set voltagebases=[11.0,33.0]", "CalcVoltageBases"]:
+        dss.Text.Command(c)
+    dss.Solution.Solve()
+    ref = {}
+    for n, v in zip(dss.Circuit.AllNodeNames(), dss.Circuit.AllBusMagPu()):
+        b, ph = n.split("."); ref.setdefault(b.lower(), {})[int(ph)] = v
+    worst = max(abs(imp[b][p] - ref[b][p]) for b in ref for p in ref[b])
+    assert worst < 1e-9, f"transformer import != hand-written: {worst:.2e} pu"
+    # LV load drew sensible voltage -> its kV base was correct (wrong base => absurd pu)
+    assert all(0.9 < imp["b1"][p] < 1.05 for p in (1, 2, 3)), imp["b1"]
+
+
+def test_transformer_impedance_from_z_and_xr():
+    """%Z + X/R nameplate style must derive xhl and loadloss correctly."""
+    io = _io()
+    import openpyxl, math
+    d = tempfile.mkdtemp(); xl = os.path.join(d, "z.xlsx")
+    wb = openpyxl.Workbook()
+    s = wb.active; s.title = "Source"; s.append(["bus", "kv", "mvasc3"]); s.append(["hv", 33, 500])
+    T = wb.create_sheet("Transformers"); T.append(["name", "hv_bus", "lv_bus", "kv_hv", "kv_lv", "kva", "z_pct", "xr_ratio"])
+    T.append(["t1", "hv", "lv", 33, 11, 5000, 8.0, 5.0])
+    Ld = wb.create_sheet("Loads"); Ld.append(["name", "bus", "kw"]); Ld.append(["l", "lv", 500])
+    wb.save(xl)
+    t = io.read_excel_feeder(xl)["transformers"][0]
+    assert abs(t["xhl"] - 8.0 * 5 / math.sqrt(26)) < 1e-6
+    assert abs(t["loadloss"] - 8.0 / math.sqrt(26)) < 1e-6

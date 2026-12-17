@@ -55,14 +55,15 @@ a purpose-built **PySide6** interface. See [Architecture](#architecture).
 - **Plots** — voltage-vs-distance and VUF-vs-distance profiles with limit bands.
 - **Export** — CSV (voltages, flows, faults), a Markdown analysis report, and PNG
   plots.
-- **Import** — read a feeder from an **Excel** workbook (transpiled to OpenDSS, so
-  all analysis works and a reusable `.dss` is written), and overlay conductor
+- **Import** — read a feeder from an **Excel** workbook — buses, lines, loads and
+  **two-winding transformers** (transpiled to OpenDSS, so all analysis works and a
+  reusable `.dss` is written), and overlay conductor
   **ratings** from Excel onto an existing feeder. See
   [docs/excel-import.md](docs/excel-import.md).
 
 ## Validated
 
-PySPA ships with a **pytest validation harness** (54 tests) that checks the
+PySPA ships with a **pytest validation harness** (56 tests) that checks the
 physics, not just that the code runs:
 
 - Phase-domain fault formulas (3φ/SLG/LL/DLG) agree with OpenDSS explicit faults to
@@ -76,7 +77,7 @@ physics, not just that the code runs:
 
 ```bash
 cd pyspa_validation
-python -m pytest        # 54 passing
+python -m pytest        # 56 passing
 ```
 
 ## Install & run
