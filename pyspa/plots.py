@@ -137,5 +137,25 @@ class PlotCanvas(FigureCanvasQTAgg):
         self._style("", "", "Voltage heat-map")
         self.draw()
 
+    def harmonic_spectrum(self, ihd, thd, bus, ihd_limit=3.0):
+        """Bar chart of individual harmonic distortion (IHD, %) at a bus, with the
+        per-harmonic limit line; the title carries the bus THD. `ihd` is
+        {order: percent}."""
+        ax = self._new_axes()
+        orders = sorted(ihd)
+        vals = [ihd[h] for h in orders]
+        xs = list(range(len(orders)))
+        colors = ["#d6453d" if v > ihd_limit else "#4a90d9" for v in vals]
+        ax.bar(xs, vals, color=colors, edgecolor="#0b0e17", linewidth=0.5,
+               width=0.6, zorder=3)
+        ax.axhline(ihd_limit, color="#e0a82e", lw=0.9, ls="--", alpha=0.9,
+                   label=f"{ihd_limit:.0f}% IEEE-519 limit")
+        ax.set_xticks(xs)
+        ax.set_xticklabels([f"h{h}" for h in orders])
+        ax.legend(fontsize=8, facecolor=PANEL, edgecolor=GRID, labelcolor=FG)
+        self._style("Harmonic order", "Voltage IHD (%)",
+                    f"Harmonic spectrum — bus {bus}  (THD {thd:.2f}%)")
+        self.draw()
+
     def save(self, path):
         self.fig.savefig(path, facecolor=PANEL, dpi=150, bbox_inches="tight")

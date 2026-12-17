@@ -76,11 +76,17 @@ a purpose-built **PySide6** interface. See [Architecture](#architecture).
   horizon — sub-hourly, multi-day), so controls act over time; reports the head
   profile, energy, voltage range, violation hours and **regulator/capacitor
   operation counts** (asset wear), and plots the duck curve.
+- **Harmonic penetration** — a **voltage-THD** study (IEEE 519): each nonlinear
+  source (loads, PV inverters, or both) injects a harmonic current spectrum as a
+  fraction of its fundamental, the network is solved at each harmonic, and the
+  resulting distortion is reported per bus — **THD** and per-order **IHD**, the
+  worst bus, the dominant harmonic, and every limit exceedance, with a harmonic
+  spectrum bar plot. Model a spectrum or feed metered values.
 - **Plots** — voltage-vs-distance and VUF-vs-distance profiles with limit bands, a
   **voltage heat-map** of the feeder (buses coloured on a continuous scale, lines
-  for context), and a **phasor diagram** showing the three-phase voltage phasors at
+  for context), a **phasor diagram** showing the three-phase voltage phasors at
   a selected bus (balanced ⇒ three equal arrows 120° apart; unbalance is visible at
-  a glance).
+  a glance), and a **harmonic spectrum** bar chart with the IEEE-519 limit.
 - **Export** — CSV (voltages, flows, faults), a Markdown analysis report, and PNG
   plots.
 - **Import** — read a feeder from **Excel, JSON or CSV** — buses, lines, loads,
@@ -93,7 +99,7 @@ a purpose-built **PySide6** interface. See [Architecture](#architecture).
 
 ## Validated
 
-PySPA ships with a **pytest validation harness** (91 tests) that checks the
+PySPA ships with a **pytest validation harness** (96 tests) that checks the
 physics, not just that the code runs:
 
 - Phase-domain fault formulas (3φ/SLG/LL/DLG) agree with OpenDSS explicit faults to
@@ -107,7 +113,7 @@ physics, not just that the code runs:
 
 ```bash
 cd pyspa_validation
-python -m pytest        # 91 passing
+python -m pytest        # 96 passing
 ```
 
 ## Install & run
