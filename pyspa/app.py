@@ -199,6 +199,7 @@ class MainWindow(QtWidgets.QMainWindow):
         act("DER hosting capacity…", self.run_hosting_capacity, am)
         act("QSTS daily time-series", lambda: self.run_qsts(), am)
         act("QSTS with profiles from CSV…", self.run_qsts_csv, am)
+        act("Reliability indices (SAIFI/SAIDI)…", self.run_reliability, am)
         act("About", self._about, hm)
 
     # ---- workflow -------------------------------------------------------
@@ -640,6 +641,39 @@ class MainWindow(QtWidgets.QMainWindow):
         self.plot_canvas.draw()
         idx = self._results_tabs.indexOf(self.plot_canvas.parent())
         # leave the Scenarios tab active (table is the primary view); plot is ready
+
+    def run_reliability(self):
+        if not self.solved:
+            self._log("! solve the power flow first"); return
+        lam, ok = QtWidgets.QInputDialog.getDouble(
+            self, "Reliability indices", "Line failure rate (interruptions/year per km):",
+            value=0.1, min=0.0, max=100.0, decimals=3)
+        if not ok:
+            return
+        rep, ok2 = QtWidgets.QInputDialog.getDouble(
+            self, "Reliability indices", "Mean repair time (hours):",
+            value=3.0, min=0.0, max=1000.0, decimals=2)
+        if not ok2:
+            return
+        self._log("computing reliability indices …")
+        r = self.feeder.reliability_indices(lambda_per_km=lam, repair_hours=rep)
+        if not r.get("ok"):
+            self._log(f"! {r.get('note')}"); return
+        L = ["RELIABILITY INDICES  (radial, no back-feed)", "=" * 52,
+             f"customers (loads): {r['n_customers']:.0f}   series components: {r['n_components']}",
+             f"line failure rate: {r['lambda_per_km']} /yr/km   "
+             f"transformer: {r['transformer_lambda']} /yr   repair: {r['repair_hours']} h", "",
+             f">> SAIFI = {r['saifi']:.3f} interruptions/customer/year",
+             f">> SAIDI = {r['saidi']:.3f} interruption-hours/customer/year",
+             f">> CAIDI = {r['caidi']:.3f} hours/interruption", "",
+             "top contributors (by SAIDI):",
+             f"  {'component':18}{'λ/yr':>8}{'cust.down':>10}{'SAIDI':>9}"]
+        for row in r["rows"][:15]:
+            L.append(f"  {row['component']:18}{row['lambda']:>8.4f}"
+                     f"{row['customers_down']:>10.0f}{row['saidi_contrib']:>9.4f}")
+        self._show_scenario("\n".join(L))
+        self._log(f"reliability: SAIFI={r['saifi']:.3f}, SAIDI={r['saidi']:.3f}, "
+                  f"CAIDI={r['caidi']:.2f}h")
 
     def _show_scenario(self, text):
         self.scenario_out.setPlainText(text)

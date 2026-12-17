@@ -323,6 +323,101 @@ class Feeder:
                 best_v, best_b = v, n.split(".")[0].lower()
         return best_v, best_b
 
+    # ---- reliability indices (SAIFI / SAIDI / CAIDI) --------------------
+    _U2KM = {1: 1.60934, 2: 0.3048, 3: 1.0, 4: 0.001, 5: 0.0003048,
+             6: 2.54e-5, 7: 1e-5}
+
+    def _loads_per_bus(self, customers_per_load=None):
+        """{bus: customer count} from the loads (default 1 customer per load)."""
+        import collections
+        cpl = customers_per_load or {}
+        out = collections.defaultdict(float)
+        i = dss.Loads.First()
+        while i:
+            nm = dss.Loads.Name()
+            dss.Circuit.SetActiveElement("Load." + nm)
+            bus = dss.CktElement.BusNames()[0].split(".")[0].lower()
+            out[bus] += float(cpl.get(nm, 1.0))
+            i = dss.Loads.Next()
+        return out
+
+    def reliability_indices(self, lambda_per_km=0.1, repair_hours=3.0,
+                            transformer_lambda=0.01, customers_per_load=None):
+        """Radial-feeder reliability indices. Each series component (line or
+        transformer), when it fails, interrupts every customer downstream of it;
+        the indices sum those interruptions over the feeder.
+
+        lambda_per_km: line failure rate (interruptions/year per km);
+        transformer_lambda: per-transformer failure rate (interruptions/year);
+        repair_hours: mean restoration time. customers_per_load optionally weights
+        each load (default 1 customer each).
+
+        SAIFI = Σ λ·N_down / N_total   (interruptions/customer/year)
+        SAIDI = Σ λ·r·N_down / N_total (interruption-hours/customer/year)
+        CAIDI = SAIDI / SAIFI          (hours per interruption)
+        Assumes a radial topology with no automatic back-feed (the conservative
+        planning case); meshed/tie sections are not modelled."""
+        import collections
+        cust = self._loads_per_bus(customers_per_load)
+        n_total = sum(cust.values())
+        if n_total <= 0:
+            return {"ok": False, "note": "no customers (loads) to assess"}
+
+        # full series-connectivity graph (lines + transformers), all in service
+        adj = collections.defaultdict(set)
+        comps = []            # (label, b1, b2, lam)
+        for el in dss.Circuit.AllElementNames():
+            low = el.lower()
+            if low.startswith("line."):
+                nm = el.split(".", 1)[1]
+                dss.Lines.Name(nm)
+                b1 = dss.Lines.Bus1().split(".")[0].lower()
+                b2 = dss.Lines.Bus2().split(".")[0].lower()
+                km = dss.Lines.Length() * self._U2KM.get(dss.Lines.Units(), 0.3048)
+                comps.append((el, b1, b2, lambda_per_km * km))
+                adj[b1].add(b2); adj[b2].add(b1)
+            elif low.startswith("transformer."):
+                dss.Circuit.SetActiveElement(el)
+                bs = [b.split(".")[0].lower() for b in dss.CktElement.BusNames()]
+                if len(bs) >= 2:
+                    comps.append((el, bs[0], bs[1], transformer_lambda))
+                    adj[bs[0]].add(bs[1]); adj[bs[1]].add(bs[0])
+
+        src = self._source_bus()
+
+        def downstream_customers(b1, b2):
+            # buses unreachable from the source when the (b1,b2) edge is cut
+            seen = {src}; q = collections.deque([src])
+            while q:
+                u = q.popleft()
+                for v in adj[u]:
+                    if {u, v} == {b1, b2}:
+                        continue
+                    if v not in seen:
+                        seen.add(v); q.append(v)
+            return sum(cust[b] for b in cust if b not in seen)
+
+        rows, saifi_sum, saidi_sum = [], 0.0, 0.0
+        for label, b1, b2, lam in comps:
+            n_down = downstream_customers(b1, b2)
+            if n_down <= 0:
+                continue
+            saifi_sum += lam * n_down
+            saidi_sum += lam * repair_hours * n_down
+            rows.append({"component": label, "lambda": lam,
+                         "customers_down": n_down,
+                         "saifi_contrib": lam * n_down / n_total,
+                         "saidi_contrib": lam * repair_hours * n_down / n_total})
+
+        saifi = saifi_sum / n_total
+        saidi = saidi_sum / n_total
+        rows.sort(key=lambda r: -r["saidi_contrib"])
+        return {"ok": True, "n_customers": n_total, "n_components": len(comps),
+                "saifi": saifi, "saidi": saidi,
+                "caidi": (saidi / saifi) if saifi > 0 else 0.0,
+                "lambda_per_km": lambda_per_km, "repair_hours": repair_hours,
+                "transformer_lambda": transformer_lambda, "rows": rows}
+
     # ---- QSTS time-series (daily) ---------------------------------------
     # typical daily multipliers (hour 0..23): a residential/mixed feeder load
     # curve (overnight low, morning and evening peaks) and a PV irradiance curve
