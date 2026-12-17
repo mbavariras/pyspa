@@ -70,3 +70,55 @@ def test_qsts_pv_follows_irradiance():
     mid = next(x for x in r["rows"] if x["hour"] == 12)
     assert night["pv_kw"] < 10 and mid["pv_kw"] > 1000      # follows the bell curve
     assert mid["head_kw"] < night["head_kw"]                # PV offsets midday demand
+
+
+def test_qsts_regulator_operation_counts():
+    """Over a day of widely varying load the regulators tap (asset wear); a flat
+    load profile produces no tap operations."""
+    F = _Feeder()
+    varying = [0.4, 0.4, 0.45, 0.5, 0.6, 0.75, 0.9, 1.0, 1.1, 1.0, 0.9, 0.85,
+               0.9, 0.95, 1.0, 1.05, 1.1, 1.15, 1.0, 0.85, 0.7, 0.6, 0.5, 0.45]
+    f = F().load(MASTER); f.solve()
+    r = f.run_qsts(load_shape=varying)
+    assert r["regulator_ops"] > 0, "varying load should move regulator taps"
+    f2 = F().load(MASTER); f2.solve()
+    r2 = f2.run_qsts(load_shape=[0.8] * 24)
+    assert r2["regulator_ops"] == 0, "flat load should not move taps"
+
+
+def test_qsts_flexible_horizon():
+    """Horizon follows shape length x step: sub-hourly and multi-day both work."""
+    F = _Feeder()
+    base = [0.4, 0.4, 0.45, 0.5, 0.6, 0.75, 0.9, 1.0, 1.1, 1.0, 0.9, 0.85,
+            0.9, 0.95, 1.0, 1.05, 1.1, 1.15, 1.0, 0.85, 0.7, 0.6, 0.5, 0.45]
+    f = F().load(MASTER); f.solve()
+    r_half = f.run_qsts(load_shape=base * 2, step_h=0.5)      # 48 pts @ 0.5h = 24h
+    assert len(r_half["rows"]) == 48 and abs(r_half["horizon_h"] - 24.0) < 1e-6
+    f2 = F().load(MASTER); f2.solve()
+    r_2day = f2.run_qsts(load_shape=base * 2, step_h=1.0)     # 48 pts @ 1h = 48h
+    assert abs(r_2day["horizon_h"] - 48.0) < 1e-6
+
+
+def test_read_profiles_csv():
+    io_fp = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__)))), "pyspa", "io_import.py")
+    spec = importlib.util.spec_from_file_location("appio_prof", io_fp)
+    import sys
+    pyspa_dir = os.path.dirname(io_fp)
+    if pyspa_dir not in sys.path:
+        sys.path.insert(0, pyspa_dir)
+    io = importlib.util.module_from_spec(spec); spec.loader.exec_module(io)
+    import csv as csvmod
+    d = tempfile.mkdtemp(); cp = os.path.join(d, "p.csv")
+    with open(cp, "w", newline="") as fh:
+        w = csvmod.writer(fh); w.writerow(["load", "pv", "step_h"])
+        for k in range(48):
+            w.writerow([0.8, 0.3 if 12 <= k < 36 else 0.0, 0.5])
+    prof = io.read_profiles_csv(cp)
+    assert len(prof["load_shape"]) == 48 and len(prof["pv_shape"]) == 48
+    assert abs(prof["step_h"] - 0.5) < 1e-9
+    # a feeder run with these profiles honours the step
+    F = _Feeder(); f = F().load(MASTER); f.solve()
+    r = f.run_qsts(load_shape=prof["load_shape"], pv_shape=prof["pv_shape"],
+                   step_h=prof["step_h"])
+    assert len(r["rows"]) == 48 and abs(r["horizon_h"] - 24.0) < 1e-6

@@ -62,10 +62,11 @@ a purpose-built **PySide6** interface. See [Architecture](#architecture).
   before a limit binds (overvoltage or thermal), reporting where reverse power flow
   begins. Honest about confounders: a regulator that holds voltage, or default line
   ratings already over 100 %, are flagged rather than reported as a false limit.
-- **QSTS daily time-series** — run a 24-hour quasi-static simulation with
-  time-varying load and PV-irradiance profiles, so controls act over the day;
-  reports the daily head profile, energy, voltage range and violation hours, and
-  plots the duck curve (feeder head vs PV output).
+- **QSTS time-series** — run a quasi-static simulation with time-varying load and
+  PV-irradiance profiles (built-in defaults, or your own from a CSV; any step and
+  horizon — sub-hourly, multi-day), so controls act over time; reports the head
+  profile, energy, voltage range, violation hours and **regulator/capacitor
+  operation counts** (asset wear), and plots the duck curve.
 - **Plots** — voltage-vs-distance and VUF-vs-distance profiles with limit bands, a
   **voltage heat-map** of the feeder (buses coloured on a continuous scale, lines
   for context), and a **phasor diagram** showing the three-phase voltage phasors at
@@ -83,7 +84,7 @@ a purpose-built **PySide6** interface. See [Architecture](#architecture).
 
 ## Validated
 
-PySPA ships with a **pytest validation harness** (80 tests) that checks the
+PySPA ships with a **pytest validation harness** (83 tests) that checks the
 physics, not just that the code runs:
 
 - Phase-domain fault formulas (3φ/SLG/LL/DLG) agree with OpenDSS explicit faults to
@@ -97,7 +98,7 @@ physics, not just that the code runs:
 
 ```bash
 cd pyspa_validation
-python -m pytest        # 80 passing
+python -m pytest        # 83 passing
 ```
 
 ## Install & run

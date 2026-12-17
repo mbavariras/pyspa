@@ -368,8 +368,24 @@ class Feeder:
                 dss.Text.Command(f"PVSystem.{dss.PVsystems.Name()}.daily=_pv")
                 i = dss.PVsystems.Next()
 
+        def _reg_taps():
+            out = {}; i = dss.RegControls.First()
+            while i:
+                out[dss.RegControls.Name()] = dss.RegControls.TapNumber()
+                i = dss.RegControls.Next()
+            return out
+
+        def _cap_states():
+            out = {}; i = dss.Capacitors.First()
+            while i:
+                out[dss.Capacitors.Name()] = tuple(dss.Capacitors.States())
+                i = dss.Capacitors.Next()
+            return out
+
         dss.Text.Command(f"Set mode=daily stepsize={step_h}h number=1")
         rows = []
+        prev_taps = prev_caps = None
+        reg_ops = cap_ops = 0
         for k in range(n):
             dss.Solution.Solve()
             conv = dss.Solution.Converged()
@@ -383,6 +399,13 @@ class Feeder:
                 i = dss.PVsystems.First()
                 while i:
                     pv_kw += dss.PVsystems.kW(); i = dss.PVsystems.Next()
+            # asset wear: count regulator tap changes and capacitor switchings
+            taps, caps = _reg_taps(), _cap_states()
+            if prev_taps is not None:
+                reg_ops += sum(abs(taps[r] - prev_taps[r]) for r in taps)
+                cap_ops += sum(sum(abs(a - b) for a, b in zip(caps[c], prev_caps[c]))
+                               for c in caps)
+            prev_taps, prev_caps = taps, caps
             viol = (vmin is not None and vmin < vmin_limit) or \
                    (vmax is not None and vmax > vmax_limit)
             rows.append({"hour": round(k * step_h, 3), "vmin": vmin, "vmax": vmax,
@@ -397,12 +420,13 @@ class Feeder:
         vmaxs = [r["vmax"] for r in rows if r["vmax"] is not None]
         energy = sum(h * step_h for h in heads)              # kWh over the horizon
         pv_energy = sum(r["pv_kw"] * step_h for r in rows)
-        return {"ok": True, "rows": rows, "step_h": step_h,
+        return {"ok": True, "rows": rows, "step_h": step_h, "horizon_h": n * step_h,
                 "peak_head_kw": max(heads), "min_head_kw": min(heads),
                 "head_energy_kwh": energy, "pv_energy_kwh": pv_energy,
                 "vmin_day": min(vmins) if vmins else None,
                 "vmax_day": max(vmaxs) if vmaxs else None,
                 "violation_hours": sum(1 for r in rows if r["violation"]) * step_h,
+                "regulator_ops": reg_ops, "capacitor_ops": cap_ops,
                 "vmin_limit": vmin_limit, "vmax_limit": vmax_limit,
                 "has_pv": has_pv}
 
