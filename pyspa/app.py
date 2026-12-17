@@ -195,6 +195,7 @@ class MainWindow(QtWidgets.QMainWindow):
         act("Load-growth sweep", self.run_load_growth, am)
         act("N-1 contingency", self.run_n1, am)
         act("Topology check", self.run_topology_check, am)
+        act("Allocate loads to feeder head…", self.run_allocate, am)
         act("About", self._about, hm)
 
     # ---- workflow -------------------------------------------------------
@@ -466,6 +467,44 @@ class MainWindow(QtWidgets.QMainWindow):
                 L.append("  - " + s)
         self._show_scenario("\n".join(L))
         self._refresh_results()
+
+    def run_allocate(self):
+        if not self.solved:
+            self._log("! solve the power flow first"); return
+        base_head = self.feeder._head_kw()
+        target, ok = QtWidgets.QInputDialog.getDouble(
+            self, "Load allocation",
+            f"Feeder-head demand to allocate (kW).\nPresent head ≈ {base_head:.0f} kW:",
+            value=round(base_head), min=1.0, max=1e9, decimals=0)
+        if not ok:
+            return
+        pf, ok2 = QtWidgets.QInputDialog.getDouble(
+            self, "Load allocation",
+            "Target power factor for all loads\n(0 = keep each load's own pf):",
+            value=0.0, min=0.0, max=1.0, decimals=3)
+        pf = pf if (ok2 and pf > 0) else None
+        self._log(f"allocating loads to a {target:.0f} kW head …")
+        r = self.feeder.allocate_loads(target, pf=pf)
+        if not r.get("ok"):
+            self._log(f"! allocation failed: {r.get('note')}"); return
+        self.feeder.solve(); self.solved = self.feeder.converged
+        self._refresh_edit_log(); self._refresh_results()
+        rows = sorted(r["per_load_kw"].items(), key=lambda kv: -kv[1])
+        L = ["LOAD ALLOCATION  (FR-2.15)", "=" * 46,
+             f"target feeder-head demand : {r['target_head_kw']:.0f} kW",
+             f"solved feeder-head demand : {r['final_head_kw']:.1f} kW "
+             f"({'converged' if r['converged'] else 'max iters'}, {r['iterations']} iter)",
+             f"allocated connected load  : {r['total_connected_kw']:.1f} kW "
+             f"across {r['n_loads']} loads"
+             + (f"  @ pf {pf}" if pf else "  (each load keeps its pf)"),
+             f"network losses            : {self.feeder.summary()['losses_kw']:.1f} kW",
+             "", "per-load kW (largest first):"]
+        for n, kw in rows[:20]:
+            L.append(f"  {n:16} {kw:9.1f}")
+        if len(rows) > 20:
+            L.append(f"  … and {len(rows) - 20} more")
+        self._show_scenario("\n".join(L))
+        self._log(f"allocated {r['n_loads']} loads → head {r['final_head_kw']:.0f} kW")
 
     def _show_scenario(self, text):
         self.scenario_out.setPlainText(text)
