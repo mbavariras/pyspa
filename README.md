@@ -71,14 +71,15 @@ a purpose-built **PySide6** interface. See [Architecture](#architecture).
   plots.
 - **Import** — read a feeder from **Excel, JSON or CSV** — buses, lines, loads,
   **two-winding transformers, voltage regulators and DER/PV** (with smart-inverter
-  control) (all three share one schema and transpile to
+  control), and lines built from **conductor geometry** (impedance via Carson's
+  equations) (all three share one schema and transpile to
   OpenDSS, so all analysis works and a reusable `.dss` is written), and overlay conductor
   **ratings** from Excel onto an existing feeder. See
   [docs/excel-import.md](docs/excel-import.md).
 
 ## Validated
 
-PySPA ships with a **pytest validation harness** (76 tests) that checks the
+PySPA ships with a **pytest validation harness** (77 tests) that checks the
 physics, not just that the code runs:
 
 - Phase-domain fault formulas (3φ/SLG/LL/DLG) agree with OpenDSS explicit faults to
@@ -92,7 +93,7 @@ physics, not just that the code runs:
 
 ```bash
 cd pyspa_validation
-python -m pytest        # 76 passing
+python -m pytest        # 77 passing
 ```
 
 ## Install & run
@@ -152,7 +153,9 @@ The MVP (Phases 0–2 of the PRD) plus several planning features are complete:
 power flow, schematic, all fault types, editing, proposals, scenarios, voltage
 angle, %VUF, plotting, export, and IEEE-13/34/123 validation.
 
-Planned next: line-geometry parameter calculation.
+The PRD's modelling roadmap (power flow, faults, DER, structured import,
+line geometry) is substantially complete; remaining items are later-phase
+(QSTS time-series, reliability indices, harmonics).
 
 ## Contributing
 
