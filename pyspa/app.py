@@ -197,7 +197,8 @@ class MainWindow(QtWidgets.QMainWindow):
         act("Topology check", self.run_topology_check, am)
         act("Allocate loads to feeder head…", self.run_allocate, am)
         act("DER hosting capacity…", self.run_hosting_capacity, am)
-        act("QSTS daily time-series", self.run_qsts, am)
+        act("QSTS daily time-series", lambda: self.run_qsts(), am)
+        act("QSTS with profiles from CSV…", self.run_qsts_csv, am)
         act("About", self._about, hm)
 
     # ---- workflow -------------------------------------------------------
@@ -561,26 +562,48 @@ class MainWindow(QtWidgets.QMainWindow):
                   + (f"{cap:.0f} kW ({r['binding']})" if cap is not None
                      else f"none within {r['max_kw']:.0f} kW"))
 
-    def run_qsts(self):
+    def run_qsts_csv(self):
         if not self.solved:
             self._log("! solve the power flow first"); return
-        self._log("running QSTS daily time-series …")
-        r = self.feeder.run_qsts()
+        base = os.path.dirname(self.path) if self.path else HERE
+        p, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "QSTS profiles CSV (columns: load, [pv], [step_h])", base, "CSV (*.csv)")
+        if not p:
+            return
+        try:
+            prof = _io().read_profiles_csv(p)
+        except Exception as e:  # noqa
+            self._log(f"! profiles CSV failed: {e}"); return
+        self.run_qsts(load_shape=prof["load_shape"], pv_shape=prof["pv_shape"],
+                      step_h=prof["step_h"], source=os.path.basename(p))
+
+    def run_qsts(self, load_shape=None, pv_shape=None, step_h=1.0, source=None):
+        if not self.solved:
+            self._log("! solve the power flow first"); return
+        self._log("running QSTS time-series …")
+        if load_shape is not None:
+            r = self.feeder.run_qsts(load_shape=load_shape, pv_shape=pv_shape, step_h=step_h)
+        else:
+            r = self.feeder.run_qsts()
         if not r.get("ok"):
             self._log(f"! {r.get('note')}"); return
+        r["_source"] = source
         self._refresh_results()
         self._last_qsts = r
-        L = ["QSTS — DAILY TIME-SERIES", "=" * 52,
-             f"horizon: {len(r['rows'])} steps @ {r['step_h']}h   "
-             f"(default load" + (" + PV irradiance" if r['has_pv'] else "") + " shapes)",
+        shapes = (f"profiles: {r['_source']}" if r.get("_source")
+                  else "default load" + (" + PV irradiance" if r['has_pv'] else "") + " shapes")
+        L = ["QSTS — TIME-SERIES", "=" * 52,
+             f"horizon: {len(r['rows'])} steps @ {r['step_h']}h = {r['horizon_h']:.1f} h   ({shapes})",
              f"peak head demand : {r['peak_head_kw']:.0f} kW   "
              f"min head : {r['min_head_kw']:.0f} kW"
              + ("  (<0 = export)" if r['min_head_kw'] < 0 else ""),
-             f"head energy      : {r['head_energy_kwh']:.0f} kWh/day"
-             + (f"   PV energy : {r['pv_energy_kwh']:.0f} kWh/day" if r['has_pv'] else ""),
-             f"voltage over day : {r['vmin_day']:.4f} – {r['vmax_day']:.4f} pu   "
+             f"head energy      : {r['head_energy_kwh']:.0f} kWh"
+             + (f"   PV energy : {r['pv_energy_kwh']:.0f} kWh" if r['has_pv'] else ""),
+             f"voltage range    : {r['vmin_day']:.4f} – {r['vmax_day']:.4f} pu   "
              f"(limits {r['vmin_limit']:.2f}–{r['vmax_limit']:.2f})",
-             f"hours in violation: {r['violation_hours']:.1f} h", "",
+             f"hours in violation: {r['violation_hours']:.1f} h",
+             f"asset operations : {r['regulator_ops']} regulator tap(s), "
+             f"{r['capacitor_ops']} capacitor switch(es)", "",
              f"{'hour':>5}{'head kW':>10}{'Vmin':>9}{'Vmax':>9}"
              + ("{:>9}".format("PV kW") if r['has_pv'] else "")]
         for row in r["rows"]:

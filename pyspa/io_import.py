@@ -300,6 +300,31 @@ def read_csv_feeder(path: str) -> dict:
     return _spec_from_tables(name, tables)
 
 
+def read_profiles_csv(path: str) -> dict:
+    """Read daily QSTS profiles from a CSV with a 'load' column and an optional
+    'pv' column (one row per time step, multipliers in 0..~1.2+). An optional
+    'step_h' column (or a single value in its first cell) sets the step length,
+    default 24 h / n steps. Returns {'load_shape', 'pv_shape', 'step_h'} for
+    Feeder.run_qsts()."""
+    import csv
+    load, pv, step = [], [], None
+    with open(path, newline="") as fh:
+        for row in csv.DictReader(fh):
+            r = {str(k).lower(): v for k, v in row.items() if k}
+            if "load" not in r:
+                raise ValueError("profiles CSV needs a 'load' column")
+            load.append(_num(r.get("load")))
+            if "pv" in r:
+                pv.append(_num(r.get("pv")))
+            if step is None and _num(r.get("step_h")) > 0:
+                step = _num(r.get("step_h"))
+    if len(load) < 2:
+        raise ValueError("profiles CSV needs at least 2 rows")
+    if step is None:
+        step = 24.0 / len(load)                 # default: profile spans one day
+    return {"load_shape": load, "pv_shape": (pv or None), "step_h": step}
+
+
 def read_feeder(path: str) -> dict:
     """Dispatch to the right reader by extension (or folder → CSV)."""
     if os.path.isdir(path):
