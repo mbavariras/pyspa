@@ -707,11 +707,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self.pd_bus = QtWidgets.QComboBox()
         self.pd_kw = le("kW (nameplate)"); self.pd_pf = le("pf (1=unity)")
         self.pd_phase = QtWidgets.QComboBox(); self.pd_phase.addItems(["3-phase", "a", "b", "c"])
+        self.pd_control = QtWidgets.QComboBox()
+        self.pd_control.addItems(["none (fixed pf)", "Volt-VAR", "Volt-Watt", "Volt-VAR + Volt-Watt"])
         b4 = QtWidgets.QPushButton("Add proposed DER / PV"); b4.clicked.connect(self.apply_der_proposal)
         for lbl, wid in [("Bus", self.pd_bus), ("kW", self.pd_kw),
-                         ("Power factor", self.pd_pf), ("Phase", self.pd_phase)]:
+                         ("Power factor", self.pd_pf), ("Phase", self.pd_phase),
+                         ("Inverter control", self.pd_control)]:
             df.addRow(lbl, wid)
-        df.addRow(QtWidgets.QLabel("pf>0 injects vars (↑V); pf<0 absorbs (↓rise)"))
+        df.addRow(QtWidgets.QLabel("fixed pf: >0 injects vars (↑V), <0 absorbs (↓rise).\n"
+                                   "smart inverter (IEEE 1547): regulates to mitigate rise."))
         df.addRow(b4); tabs.addTab(dw, "DER / PV")
 
         lay.addWidget(tabs)
@@ -797,9 +801,10 @@ class MainWindow(QtWidgets.QMainWindow):
     def apply_der_proposal(self):
         ph = self.pd_phase.currentText()
         phn = None if ph == "3-phase" else {"a": 1, "b": 2, "c": 3}[ph]
+        ctrl = {0: None, 1: "voltvar", 2: "voltwatt", 3: "vv_vw"}[self.pd_control.currentIndex()]
         self._apply_proposal(lambda: self.feeder.add_der(
             self.pd_bus.currentText(), _f(self.pd_kw.text()),
-            _f(self.pd_pf.text(), 1.0), phn))
+            _f(self.pd_pf.text(), 1.0), phn, control=ctrl))
 
     def _plots_panel(self):
         w = QtWidgets.QWidget(); lay = QtWidgets.QVBoxLayout(w)
