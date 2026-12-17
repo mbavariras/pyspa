@@ -36,12 +36,23 @@ meaningful.
 `kv` defaults from the bus base (line-to-line for 3-phase, line-to-neutral for
 single-phase).
 
+### `Transformers` (optional)
+| name | hv_bus | lv_bus | [phases=3] | [nodes] | kv_hv | kv_lv | kva | xhl_pct | [loadloss_pct=0] | [conn_hv=delta] | [conn_lv=wye] |
+|------|--------|--------|-----------|---------|-------|-------|-----|---------|------------------|-----------------|---------------|
+
+Models a substation (or in-feeder) transformer, so the feeder can be sourced from
+the HV side. `xhl_pct` is the positive-sequence reactance (% on the kVA base) and
+`loadloss_pct` is the resistive part (% — equals the load-loss %). Alternatively,
+give nameplate `z_pct` (%Z) and `xr_ratio` (X/R) and PySPA derives both. `kv_hv` /
+`kv_lv` are line-to-line. The LV-side base kV **propagates automatically** to
+downstream buses and loads, so you don't restate it per load.
+
 ### `Buses` (optional)
 | name | [x] | [y] | [kv] |
 |------|-----|-----|------|
 
 Coordinates for the schematic and voltage profile; per-bus base kV if it differs
-from the source.
+from what propagates from the source/transformers.
 
 ### `Ratings` (optional — overlay)
 | line | normamps | [emergamps] |
@@ -52,10 +63,11 @@ Conductor ratings from Excel…**, to give a `.dss` feeder real current ratings.
 
 ## Notes / current limits
 
-- Transformers are not yet imported — model a single-voltage feeder with the
-  source at the feeder head (the common distribution-planning case). Multi-voltage
-  import is a planned follow-up.
+- Two-winding transformers are supported (HV source → substation transformer → LV
+  feeder); the LV base kV propagates to downstream loads. Three-winding
+  transformers, regulators/LTC taps and auto-transformers are follow-ups.
 - Line impedance is given directly as sequence values (`r1/x1/r0/x0`), which
   avoids OpenDSS linecode/units pitfalls.
 - The importer is validated to reproduce an equivalent hand-written OpenDSS model
-  exactly (see `pyspa_validation/tests/test_excel_import.py`).
+  exactly — including a transformer feeder with inferred LV load kV (see
+  `pyspa_validation/tests/test_excel_import.py`).

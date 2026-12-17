@@ -123,6 +123,33 @@ def read_excel_feeder(path: str) -> dict:
             "conn": _str(r.get("conn"), "wye"), "model": int(_num(r.get("model"), 1)),
         })
 
+    transformers = []
+    for r in rows("transformers"):
+        nm = _str(r.get("name"))
+        if not nm:
+            continue
+        ph = int(_num(r.get("phases"), 3))
+        # impedance: prefer explicit %X (xhl) and %R (loadloss); else derive from
+        # %Z and X/R ratio (common on utility nameplates).
+        xhl = _num(r.get("xhl_pct"), _num(r.get("x_pct")))
+        rpct = _num(r.get("loadloss_pct"), _num(r.get("r_pct")))
+        z = _num(r.get("z_pct"))
+        xr = _num(r.get("xr_ratio"))
+        if xhl <= 0 and z > 0:
+            if xr > 0:
+                xhl = z * xr / math.sqrt(1 + xr * xr)
+                rpct = rpct or z / math.sqrt(1 + xr * xr)
+            else:
+                xhl = z            # treat %Z as reactance when X/R unknown
+        transformers.append({
+            "name": nm, "hv_bus": _str(r.get("hv_bus")), "lv_bus": _str(r.get("lv_bus")),
+            "phases": ph, "nodes": _nodes(r, ph),
+            "kv_hv": _num(r.get("kv_hv")), "kv_lv": _num(r.get("kv_lv")),
+            "kva": _num(r.get("kva")), "xhl": xhl, "loadloss": rpct,
+            "conn_hv": _str(r.get("conn_hv"), "delta"),
+            "conn_lv": _str(r.get("conn_lv"), "wye"),
+        })
+
     coords, bus_kv = {}, {}
     for r in rows("buses"):
         nm = _str(r.get("name")).lower()
@@ -142,7 +169,34 @@ def read_excel_feeder(path: str) -> dict:
     name = os.path.splitext(os.path.basename(path))[0]
     name = "".join(c if c.isalnum() else "_" for c in name) or "imported"
     return {"name": name, "source": source, "lines": lines, "loads": loads,
-            "coords": coords, "bus_kv": bus_kv, "ratings": ratings}
+            "transformers": transformers, "coords": coords, "bus_kv": bus_kv,
+            "ratings": ratings}
+
+
+def _bus_base_kv(spec: dict) -> dict:
+    """Propagate line-to-line base kV to every bus from the source, over lines
+    (same kV both ends) and transformers (HV↔LV kV change). Lets loads on the LV
+    side of a transformer get the right kV at build time, which the single-voltage
+    default cannot. Buses given an explicit kV in the Buses sheet keep it."""
+    import collections
+    adj = collections.defaultdict(list)          # bus -> [(bus, kv_at_that_bus)]
+    for ln in spec["lines"]:
+        b1, b2 = ln["bus1"].lower(), ln["bus2"].lower()
+        adj[b1].append((b2, None)); adj[b2].append((b1, None))   # None = same kV
+    for t in spec.get("transformers", []):
+        hv, lv = t["hv_bus"].lower(), t["lv_bus"].lower()
+        adj[hv].append((lv, t["kv_lv"])); adj[lv].append((hv, t["kv_hv"]))
+    src = spec["source"]["bus"].lower()
+    base = dict(spec.get("bus_kv", {}))          # explicit overrides win
+    base.setdefault(src, spec["source"]["kv"])
+    q = collections.deque([src])
+    while q:
+        u = q.popleft()
+        for v, kv_change in adj[u]:
+            kv = kv_change if kv_change is not None else base[u]
+            if v not in base:
+                base[v] = kv; q.append(v)
+    return base
 
 
 # ---- spec -> OpenDSS --------------------------------------------------------
@@ -168,16 +222,27 @@ def spec_to_dss(spec: dict, dss_path: str) -> str:
             c += f" emergamps={ln['emergamps'] or ln['normamps'] * 1.25}"
         cmds.append(c)
 
+    for t in spec.get("transformers", []):
+        c = (f"New Transformer.{t['name']} phases={t['phases']} windings=2 "
+             f"xhl={t['xhl']}")
+        if t["loadloss"] > 0:
+            c += f" %loadloss={t['loadloss']}"
+        c += (f" buses=({t['hv_bus']}.{t['nodes']} {t['lv_bus']}.{t['nodes']}) "
+              f"conns=({t['conn_hv']} {t['conn_lv']}) "
+              f"kvs=({t['kv_hv']} {t['kv_lv']}) kvas=({t['kva']} {t['kva']})")
+        cmds.append(c)
+
+    base_kv = _bus_base_kv(spec)
     for ld in spec["loads"]:
         kv = ld["kv"]
         if kv <= 0:
-            base = spec["bus_kv"].get(ld["bus"].lower(), src["kv"])
+            base = base_kv.get(ld["bus"].lower(), src["kv"])
             kv = base if ld["phases"] >= 3 else base / math.sqrt(3)
         cmds.append(f"New Load.{ld['name']} bus1={ld['bus']}.{ld['nodes']} "
                     f"phases={ld['phases']} conn={ld['conn']} kv={kv:.5f} "
                     f"kw={ld['kw']} kvar={ld['kvar']} model={ld['model']}")
 
-    kvs = sorted({src["kv"], *spec["bus_kv"].values()})
+    kvs = sorted({src["kv"], *base_kv.values()})
     cmds.append("Set voltagebases=[" + ",".join(f"{k}" for k in kvs) + "]")
     cmds.append("CalcVoltageBases")
 
@@ -260,6 +325,13 @@ def write_excel_template(path: str) -> str:
     rt = wb.create_sheet("Ratings")
     rt.append(["line", "normamps", "emergamps"])
     rt.append(["l1", 300, 375]); rt.append(["l2", 300, 375])
+
+    # Transformers sheet: headers only (this sample feeder has no transformer, so
+    # the source sits at the feeder head). Add a row to model a substation
+    # transformer; the LV side's base kV then propagates to downstream loads.
+    tx = wb.create_sheet("Transformers")
+    tx.append(["name", "hv_bus", "lv_bus", "phases", "nodes", "kv_hv", "kv_lv",
+               "kva", "xhl_pct", "loadloss_pct", "conn_hv", "conn_lv"])
 
     wb.save(path)
     return path
