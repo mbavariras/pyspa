@@ -68,6 +68,16 @@ both sides). `ptratio` defaults to the monitored winding's line-to-neutral volta
 over 120 V, so normally you only set `vreg` and `band`. The tap moves during the
 solve to hold the set point (up to its ±16 step limit).
 
+### `DER` (optional)
+| name | bus | kw | [pf=1] | [phases=3] | [nodes] | [control] |
+|------|-----|----|--------|-----------|---------|-----------|
+
+Distributed generation / PV (rooftop solar) at a bus, as a snapshot nameplate
+injection (modelled as an OpenDSS PVSystem). `pf` follows the OpenDSS sign
+convention (pf > 0 injects reactive, pf < 0 absorbs). `control` adds a
+smart-inverter mode: blank (fixed pf), `voltvar`, `voltwatt`, or `vv_vw` (IEEE
+1547-2018 default curves).
+
 ### `Buses` (optional)
 | name | [x] | [y] | [kv] |
 |------|-----|-----|------|

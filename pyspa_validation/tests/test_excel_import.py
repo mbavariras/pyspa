@@ -256,3 +256,41 @@ def test_regulator_boosts_and_matches_handwritten():
         b, ph = n.split("."); ref.setdefault(b.lower(), {})[int(ph)] = v
     worst = max(abs(imp[b][p] - ref[b][p]) for b in ref for p in ref[b] if b in imp)
     assert worst < 1e-6, f"regulator import != hand-written: {worst:.2e} pu"
+
+
+def test_der_sheet_imports_pv_and_control():
+    """A DER sheet adds PV to the imported feeder (raising voltage), and a 'control'
+    value attaches a smart-inverter control (mitigating the rise)."""
+    io = _io()
+    import openpyxl
+    d = tempfile.mkdtemp()
+
+    def build(control):
+        xl = os.path.join(d, f"der_{control or 'none'}.xlsx"); wb = openpyxl.Workbook()
+        s = wb.active; s.title = "Source"; s.append(["bus", "kv", "mvasc3"]); s.append(["src", 11, 500])
+        L = wb.create_sheet("Lines"); L.append(["name", "bus1", "bus2", "length", "units", "r1", "x1"])
+        L.append(["l1", "src", "end", 8, "km", 0.3, 0.35])
+        Ld = wb.create_sheet("Loads"); Ld.append(["name", "bus", "kw", "kvar"]); Ld.append(["ld", "end", 200, 60])
+        De = wb.create_sheet("DER"); De.append(["name", "bus", "kw", "pf", "control"])
+        De.append(["pv1", "end", 3000, 1.0, control or ""])
+        wb.save(xl); return xl
+
+    # capture each voltage immediately after its own solve (single global circuit)
+    f_none_load = io.import_feeder(build(""))
+    f_none_load.solve()
+    v_with = max(f_none_load.bus_voltages_pu()["end"].values())
+
+    # no-DER baseline
+    xl0 = os.path.join(d, "nodeer.xlsx"); wb = openpyxl.Workbook()
+    s = wb.active; s.title = "Source"; s.append(["bus", "kv", "mvasc3"]); s.append(["src", 11, 500])
+    L = wb.create_sheet("Lines"); L.append(["name", "bus1", "bus2", "length", "units", "r1", "x1"])
+    L.append(["l1", "src", "end", 8, "km", 0.3, 0.35])
+    Ld = wb.create_sheet("Loads"); Ld.append(["name", "bus", "kw", "kvar"]); Ld.append(["ld", "end", 200, 60])
+    wb.save(xl0)
+    f0 = io.import_feeder(xl0); f0.solve()
+    v_without = max(f0.bus_voltages_pu()["end"].values())
+    assert v_with > v_without + 1e-3, "DER sheet PV should raise the voltage"
+
+    fc = io.import_feeder(build("voltvar")); fc.solve()
+    v_ctrl = max(fc.bus_voltages_pu()["end"].values())
+    assert v_ctrl < v_with - 1e-3, "voltvar control should mitigate the rise"
