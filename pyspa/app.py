@@ -203,6 +203,8 @@ class MainWindow(QtWidgets.QMainWindow):
         act("Harmonic penetration (voltage THD)…", self.run_harmonics, am)
         act("Protection coordination…", self.run_protection, am)
         act("Arc-flash incident energy…", self.run_arcflash, am)
+        act("Voltage sag (fault at bus)…", self.run_voltage_sag, am)
+        act("Sag area of vulnerability…", self.run_sag_aov, am)
         act("About", self._about, hm)
 
     # ---- workflow -------------------------------------------------------
@@ -694,6 +696,67 @@ class MainWindow(QtWidgets.QMainWindow):
         self._show_scenario("\n".join(L))
         self._log(f"reliability: SAIFI={r['saifi']:.3f}, SAIDI={r['saidi']:.3f}, "
                   f"CAIDI={r['caidi']:.2f}h")
+
+    def _sag_phases(self):
+        kind, ok = QtWidgets.QInputDialog.getItem(
+            self, "Voltage sag", "Fault type:",
+            ["3-phase", "single-line-to-ground"], 0, False)
+        if not ok:
+            return None
+        return 3 if kind == "3-phase" else 1
+
+    def run_voltage_sag(self):
+        if not self.solved:
+            self._log("! solve the power flow first"); return
+        bus = self.fault_bus.currentText()
+        if not bus:
+            self._log("! pick a fault bus in the Fault Study tab"); return
+        ph = self._sag_phases()
+        if ph is None:
+            return
+        self._log(f"computing voltage sag for a fault at {bus} …")
+        r = self.feeder.voltage_sag(bus, phases=ph)
+        if not r.get("ok"):
+            self._log("! sag solve did not converge"); return
+        L = ["VOLTAGE SAG  (bolted fault, retained voltage)", "=" * 52,
+             f"fault at bus {r['fault_bus']}  ({'3-phase' if r['phases']==3 else 'SLG'})"
+             f"   sag threshold {r['sag_threshold']:.2f} pu",
+             f"buses sagged below threshold: {r['n_sagged']} of {r['n_buses']}", "",
+             f"  {'bus':12}{'retained pu':>12}   sag?"]
+        for row in r["rows"]:
+            L.append(f"  {row['bus']:12}{row['retained']:>12.3f}   {'SAG' if row['sag'] else ''}")
+        self._show_scenario("\n".join(L))
+        self._log(f"sag @ {bus}: {r['n_sagged']}/{r['n_buses']} buses below "
+                  f"{r['sag_threshold']:.2f} pu, min {r['min_retained']:.3f}")
+
+    def run_sag_aov(self):
+        if not self.solved:
+            self._log("! solve the power flow first"); return
+        mon = self.fault_bus.currentText()
+        mon, ok = QtWidgets.QInputDialog.getText(
+            self, "Sag area of vulnerability", "Monitored (sensitive) bus:", text=mon)
+        if not ok or not mon.strip():
+            return
+        ph = self._sag_phases()
+        if ph is None:
+            return
+        self._log(f"scanning fault locations for the sag seen at {mon} …")
+        r = self.feeder.sag_area_of_vulnerability(mon.strip(), phases=ph)
+        if not r.get("ok"):
+            self._log(f"! {r.get('note', 'could not compute')}"); return
+        L = ["SAG AREA OF VULNERABILITY", "=" * 52,
+             f"monitored bus: {r['monitor_bus']}  ({'3-phase' if r['phases']==3 else 'SLG'})"
+             f"   threshold {r['threshold']:.2f} pu",
+             f">> {r['n_vulnerable']} of {r['n_fault_locations']} fault locations "
+             f"drag {r['monitor_bus']} below {r['threshold']:.2f} pu "
+             f"({r['vulnerable_fraction']*100:.0f}% of the feeder)", "",
+             f"  {'fault at':12}{'retained @mon':>14}   vulnerable?"]
+        for row in r["rows"]:
+            L.append(f"  {row['fault_bus']:12}{row['retained_at_monitor']:>14.3f}"
+                     f"   {'YES' if row['vulnerable'] else ''}")
+        self._show_scenario("\n".join(L))
+        self._log(f"AoV {mon}: {r['n_vulnerable']}/{r['n_fault_locations']} "
+                  f"locations vulnerable ({r['vulnerable_fraction']*100:.0f}%)")
 
     def run_arcflash(self):
         if not self.solved:

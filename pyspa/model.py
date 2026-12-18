@@ -963,6 +963,71 @@ class Feeder:
                 "incident_cal": e_cal, "incident_j": e_j,
                 "arc_flash_boundary_mm": afb, "ppe_category": cat}
 
+    # ---- voltage sag / fault ride-through --------------------------------
+    def _retained_voltages(self, fault_bus, phases=3, rfault=0.0001):
+        """Per-bus retained voltage (worst phase, pu) for a bolted fault at
+        `fault_bus`. Loads are disabled so the result is the network's sag
+        response (pre-fault ~1 pu), which is load-independent and always
+        converges. Restores the feeder afterwards."""
+        names = []
+        i = dss.Loads.First()
+        while i:
+            names.append(dss.Loads.Name()); i = dss.Loads.Next()
+        for nm in names:
+            dss.Text.Command(f"Edit Load.{nm} enabled=no")
+        spec = fault_bus if phases == 3 else f"{fault_bus}.1"
+        dss.Text.Command(f"New Fault.pyspa_sag bus1={spec} phases={phases} r={rfault}")
+        dss.Solution.Solve()
+        conv = dss.Solution.Converged()
+        acc = {}
+        for nm, val in zip(dss.Circuit.AllNodeNames(), dss.Circuit.AllBusMagPu()):
+            acc.setdefault(nm.split(".")[0].lower(), []).append(val)
+        retained = {b: min(xs) for b, xs in acc.items()}   # worst phase per bus
+        self._restore_base()
+        return retained, conv
+
+    def voltage_sag(self, fault_bus, phases=3, rfault=0.0001, sag_threshold=0.9):
+        """Retained voltage at every bus for a bolted fault at `fault_bus`
+        (phases=3 for a three-phase fault, 1 for single-line-to-ground). Buses
+        electrically close to the fault sag deepest; a bus on a dead-end lateral
+        retains its tap-point voltage. Flags every bus whose retained voltage
+        falls below `sag_threshold` (0.9 pu = the usual sag limit)."""
+        retained, conv = self._retained_voltages(fault_bus, phases, rfault)
+        rows = [{"bus": b, "retained": v, "sag": v < sag_threshold}
+                for b, v in retained.items()]
+        rows.sort(key=lambda r: r["retained"])
+        n_sag = sum(1 for r in rows if r["sag"])
+        return {"ok": conv, "fault_bus": fault_bus.lower(), "phases": phases,
+                "sag_threshold": sag_threshold, "n_buses": len(rows),
+                "n_sagged": n_sag,
+                "min_retained": rows[0]["retained"] if rows else None,
+                "rows": rows}
+
+    def sag_area_of_vulnerability(self, monitor_bus, threshold=0.9, phases=3,
+                                  rfault=0.0001):
+        """Area of vulnerability for a sensitive load at `monitor_bus`: fault each
+        bus in turn and record the voltage the monitor retains. The fault
+        locations that drag the monitor below `threshold` are its vulnerable area
+        — the part of the feeder where a fault would trip or disturb that load."""
+        mb = monitor_bus.lower()
+        src = self._source_bus()
+        buses = [b.lower() for b in dss.Circuit.AllBusNames() if b.lower() != src]
+        rows = []
+        for fb in buses:
+            retained, conv = self._retained_voltages(fb, phases, rfault)
+            rv = retained.get(mb)
+            if rv is None:
+                continue
+            rows.append({"fault_bus": fb, "retained_at_monitor": rv,
+                         "vulnerable": rv < threshold, "converged": conv})
+        rows.sort(key=lambda r: r["retained_at_monitor"])
+        n_vuln = sum(1 for r in rows if r["vulnerable"])
+        return {"ok": True, "monitor_bus": mb, "threshold": threshold,
+                "phases": phases, "n_fault_locations": len(rows),
+                "n_vulnerable": n_vuln,
+                "vulnerable_fraction": (n_vuln / len(rows)) if rows else 0.0,
+                "rows": rows}
+
     def _line_rated(self):
         i = dss.Lines.First()
         while i:
