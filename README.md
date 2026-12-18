@@ -76,6 +76,12 @@ a purpose-built **PySide6** interface. See [Architecture](#architecture).
   horizon — sub-hourly, multi-day), so controls act over time; reports the head
   profile, energy, voltage range, violation hours and **regulator/capacitor
   operation counts** (asset wear), and plots the duck curve.
+- **Voltage sag / fault ride-through** — for a bolted fault at any bus, the
+  **retained voltage** at every other bus (buses electrically close to the fault
+  sag deepest; a dead-end lateral holds its tap-point voltage), and an **area of
+  vulnerability** for a sensitive load: fault each bus in turn and find which fault
+  locations drag the monitored bus below threshold — the share of the feeder where
+  a fault would disturb or trip that load. Three-phase or SLG.
 - **Arc-flash incident energy** — **IEEE 1584-2002** hazard calculation on the
   fault engine: the three-phase bolted current gives the arcing current, and the
   protection clearing time (optionally timed on that arcing current via a device
@@ -113,7 +119,7 @@ a purpose-built **PySide6** interface. See [Architecture](#architecture).
 
 ## Validated
 
-PySPA ships with a **pytest validation harness** (110 tests) that checks the
+PySPA ships with a **pytest validation harness** (116 tests) that checks the
 physics, not just that the code runs:
 
 - Phase-domain fault formulas (3φ/SLG/LL/DLG) agree with OpenDSS explicit faults to
@@ -127,7 +133,7 @@ physics, not just that the code runs:
 
 ```bash
 cd pyspa_validation
-python -m pytest        # 110 passing
+python -m pytest        # 116 passing
 ```
 
 ## Install & run
