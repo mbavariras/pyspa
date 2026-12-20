@@ -202,6 +202,9 @@ class MainWindow(QtWidgets.QMainWindow):
         act("Reliability indices (SAIFI/SAIDI)…", self.run_reliability, am)
         act("Harmonic penetration (voltage THD)…", self.run_harmonics, am)
         act("Protection coordination…", self.run_protection, am)
+        act("Arc-flash incident energy…", self.run_arcflash, am)
+        act("Voltage sag (fault at bus)…", self.run_voltage_sag, am)
+        act("Sag area of vulnerability…", self.run_sag_aov, am)
         act("About", self._about, hm)
 
     # ---- workflow -------------------------------------------------------
@@ -693,6 +696,118 @@ class MainWindow(QtWidgets.QMainWindow):
         self._show_scenario("\n".join(L))
         self._log(f"reliability: SAIFI={r['saifi']:.3f}, SAIDI={r['saidi']:.3f}, "
                   f"CAIDI={r['caidi']:.2f}h")
+
+    def _sag_phases(self):
+        kind, ok = QtWidgets.QInputDialog.getItem(
+            self, "Voltage sag", "Fault type:",
+            ["3-phase", "single-line-to-ground"], 0, False)
+        if not ok:
+            return None
+        return 3 if kind == "3-phase" else 1
+
+    def run_voltage_sag(self):
+        if not self.solved:
+            self._log("! solve the power flow first"); return
+        bus = self.fault_bus.currentText()
+        if not bus:
+            self._log("! pick a fault bus in the Fault Study tab"); return
+        ph = self._sag_phases()
+        if ph is None:
+            return
+        self._log(f"computing voltage sag for a fault at {bus} …")
+        r = self.feeder.voltage_sag(bus, phases=ph)
+        if not r.get("ok"):
+            self._log("! sag solve did not converge"); return
+        L = ["VOLTAGE SAG  (bolted fault, retained voltage)", "=" * 52,
+             f"fault at bus {r['fault_bus']}  ({'3-phase' if r['phases']==3 else 'SLG'})"
+             f"   sag threshold {r['sag_threshold']:.2f} pu",
+             f"buses sagged below threshold: {r['n_sagged']} of {r['n_buses']}", "",
+             f"  {'bus':12}{'retained pu':>12}   sag?"]
+        for row in r["rows"]:
+            L.append(f"  {row['bus']:12}{row['retained']:>12.3f}   {'SAG' if row['sag'] else ''}")
+        self._show_scenario("\n".join(L))
+        self._log(f"sag @ {bus}: {r['n_sagged']}/{r['n_buses']} buses below "
+                  f"{r['sag_threshold']:.2f} pu, min {r['min_retained']:.3f}")
+
+    def run_sag_aov(self):
+        if not self.solved:
+            self._log("! solve the power flow first"); return
+        mon = self.fault_bus.currentText()
+        mon, ok = QtWidgets.QInputDialog.getText(
+            self, "Sag area of vulnerability", "Monitored (sensitive) bus:", text=mon)
+        if not ok or not mon.strip():
+            return
+        ph = self._sag_phases()
+        if ph is None:
+            return
+        self._log(f"scanning fault locations for the sag seen at {mon} …")
+        r = self.feeder.sag_area_of_vulnerability(mon.strip(), phases=ph)
+        if not r.get("ok"):
+            self._log(f"! {r.get('note', 'could not compute')}"); return
+        L = ["SAG AREA OF VULNERABILITY", "=" * 52,
+             f"monitored bus: {r['monitor_bus']}  ({'3-phase' if r['phases']==3 else 'SLG'})"
+             f"   threshold {r['threshold']:.2f} pu",
+             f">> {r['n_vulnerable']} of {r['n_fault_locations']} fault locations "
+             f"drag {r['monitor_bus']} below {r['threshold']:.2f} pu "
+             f"({r['vulnerable_fraction']*100:.0f}% of the feeder)", "",
+             f"  {'fault at':12}{'retained @mon':>14}   vulnerable?"]
+        for row in r["rows"]:
+            L.append(f"  {row['fault_bus']:12}{row['retained_at_monitor']:>14.3f}"
+                     f"   {'YES' if row['vulnerable'] else ''}")
+        self._show_scenario("\n".join(L))
+        self._log(f"AoV {mon}: {r['n_vulnerable']}/{r['n_fault_locations']} "
+                  f"locations vulnerable ({r['vulnerable_fraction']*100:.0f}%)")
+
+    def run_arcflash(self):
+        if not self.solved:
+            self._log("! solve the power flow first"); return
+        bus = self.fault_bus.currentText()
+        if not bus:
+            self._log("! pick a fault bus in the Fault Study tab"); return
+        equip, ok = QtWidgets.QInputDialog.getItem(
+            self, "Arc-flash (IEEE 1584)", "Equipment class:",
+            ["mv_switchgear", "mv_openair", "lv_switchgear", "lv_panel", "cable"],
+            0, False)
+        if not ok:
+            return
+        tclr, ok2 = QtWidgets.QInputDialog.getDouble(
+            self, "Arc-flash (IEEE 1584)", "Protection clearing (arcing) time (s):",
+            value=0.20, min=0.001, max=10.0, decimals=3)
+        if not ok2:
+            return
+        kv, ok3 = QtWidgets.QInputDialog.getDouble(
+            self, "Arc-flash (IEEE 1584)", "System voltage (kV, line-to-line):",
+            value=11.0, min=0.1, max=15.0, decimals=3)
+        if not ok3:
+            return
+        self._log(f"computing bolted fault current at {bus} …")
+        saved = list(self.feeder.edits)
+        fr = faults.fault_study(bus, master_path=self.path, edits=saved)
+        self.feeder.load(self.path); self.feeder.edits = saved
+        self.feeder.reapply_edits(); self.feeder.solve()
+        if not fr.get("ok"):
+            self._log(f"! fault current unavailable at {bus}: {fr.get('note')}"); return
+        r = self.feeder.arc_flash(bolted_ka=fr["i3ph_ka"], voltage_kv=kv,
+                                  clearing_s=tclr, equipment=equip)
+        if not r.get("ok"):
+            self._log(f"! {r.get('note')}"); return
+        afb_m = r["arc_flash_boundary_mm"] / 1000.0
+        L = ["ARC-FLASH INCIDENT ENERGY  (IEEE 1584-2002)", "=" * 56,
+             f"bus {bus}:  bolted {r['bolted_ka']:.2f} kA   arcing {r['arcing_ka']:.2f} kA   "
+             f"{r['voltage_kv']:g} kV",
+             f"equipment: {r['equipment']}  (gap {r['gap_mm']:g} mm, x={r['x']:g}, "
+             f"working dist {r['working_dist_mm']:g} mm)",
+             f"clearing time: {r['clearing_s']:.3f} s   "
+             f"{'grounded' if r['grounded'] else 'ungrounded'}, {r['config']} electrodes", "",
+             f">> incident energy = {r['incident_cal']:.2f} cal/cm²  "
+             f"({r['incident_j']:.2f} J/cm²)",
+             f">> arc-flash boundary = {r['arc_flash_boundary_mm']:.0f} mm  ({afb_m:.2f} m)",
+             f">> PPE category: {r['ppe_category']}"]
+        if r["incident_cal"] > 40:
+            L.append("   WARNING: energy above 40 cal/cm² — no PPE rated; de-energize to work.")
+        self._show_scenario("\n".join(L))
+        self._log(f"arc-flash @ {bus}: {r['incident_cal']:.2f} cal/cm², "
+                  f"AFB {afb_m:.2f} m, {r['ppe_category']}")
 
     def run_protection(self):
         if not self.solved:

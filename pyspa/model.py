@@ -879,6 +879,155 @@ class Feeder:
                 "n_miscoordinated": sum(1 for p in pairs if not p["coordinated"]),
                 "underrated_devices": duty}
 
+    # ---- arc-flash incident energy (IEEE 1584-2002) ---------------------
+    # Equipment presets -> (gap mm, distance exponent x, working distance mm).
+    # From IEEE 1584-2002 Table 1/2 (typical values by equipment and voltage).
+    _ARC_EQUIP = {
+        "mv_switchgear": (153.0, 0.973, 910.0),      # 5-15 kV metal-clad
+        "mv_openair":    (153.0, 2.000, 910.0),
+        "lv_switchgear": (32.0, 1.473, 610.0),       # 0.208-1 kV
+        "lv_panel":      (25.0, 1.641, 455.0),       # MCC / panelboard
+        "cable":         (13.0, 2.000, 455.0),
+    }
+
+    @classmethod
+    def arc_flash(cls, bolted_ka, voltage_kv, clearing_s=None, device=None,
+                  equipment="mv_switchgear", gap_mm=None, x=None,
+                  working_dist_mm=None, config="box", grounded=True):
+        """Arc-flash incident energy by IEEE 1584-2002.
+
+        `bolted_ka` is the three-phase bolted fault current (from the IEC 60909
+        study); `voltage_kv` the system voltage. The arcing current Ia is reduced
+        from the bolted value by the standard's empirical fit. The arcing time is
+        `clearing_s` if given, else computed from a `device` dict
+        {curve, pickup, tds} evaluated at Ia (so the protective device is timed on
+        the actual arcing current, not the bolted current).
+
+        Returns the arcing current, the incident energy at the working distance
+        (cal/cm^2 and J/cm^2), the arc-flash boundary (the distance at which the
+        energy falls to 5 J/cm^2 ~ 1.2 cal/cm^2), and the PPE category band.
+        Valid for 0.208-15 kV; a box (enclosed) or open-air electrode layout and
+        grounded/ungrounded system are selected by `config`/`grounded`."""
+        import math
+        g0, x0, d0 = cls._ARC_EQUIP.get(equipment, cls._ARC_EQUIP["mv_switchgear"])
+        G = gap_mm if gap_mm is not None else g0
+        X = x if x is not None else x0
+        D = working_dist_mm if working_dist_mm is not None else d0
+        box = config.lower() == "box"
+
+        # arcing current (kA)
+        lg_ibf = math.log10(bolted_ka)
+        if voltage_kv < 1.0:
+            K = -0.097 if box else -0.153
+            lg_ia = (K + 0.662 * lg_ibf + 0.0966 * voltage_kv + 0.000526 * G
+                     + 0.5588 * voltage_kv * lg_ibf - 0.00304 * G * lg_ibf)
+        else:
+            lg_ia = 0.00402 + 0.983 * lg_ibf
+        ia = min(10 ** lg_ia, bolted_ka)                 # capped at 1.0 pu (per 1584)
+
+        # arcing time
+        if clearing_s is None:
+            if not device:
+                raise ValueError("provide clearing_s or a device for arcing time")
+            clearing_s = cls.relay_operating_time(
+                device["curve"], ia * 1000.0, device["pickup"], device["tds"])
+        if clearing_s == float("inf"):
+            return {"ok": False, "note": "device does not trip at the arcing current",
+                    "arcing_ka": ia}
+
+        # normalized then actual incident energy
+        K1 = -0.555 if box else -0.792
+        K2 = -0.113 if grounded else 0.0
+        en = 10 ** (K1 + K2 + 1.081 * math.log10(ia) + 0.0011 * G)
+        cf = 1.0 if voltage_kv > 1.0 else 1.5
+        e_cal = cf * en * (clearing_s / 0.2) * (610.0 / D) ** X
+        e_j = 4.184 * e_cal
+        afb = 610.0 * (4.184 * cf * en * (clearing_s / 0.2) / 5.0) ** (1.0 / X)
+
+        if e_cal <= 1.2:
+            cat = "below AFB threshold"
+        elif e_cal <= 4:
+            cat = "CAT 1"
+        elif e_cal <= 8:
+            cat = "CAT 2"
+        elif e_cal <= 25:
+            cat = "CAT 3"
+        elif e_cal <= 40:
+            cat = "CAT 4"
+        else:
+            cat = ">40 cal/cm2 — de-energize"
+        return {"ok": True, "bolted_ka": bolted_ka, "voltage_kv": voltage_kv,
+                "arcing_ka": ia, "clearing_s": clearing_s, "gap_mm": G,
+                "x": X, "working_dist_mm": D, "config": config,
+                "grounded": grounded, "equipment": equipment,
+                "incident_cal": e_cal, "incident_j": e_j,
+                "arc_flash_boundary_mm": afb, "ppe_category": cat}
+
+    # ---- voltage sag / fault ride-through --------------------------------
+    def _retained_voltages(self, fault_bus, phases=3, rfault=0.0001):
+        """Per-bus retained voltage (worst phase, pu) for a bolted fault at
+        `fault_bus`. Loads are disabled so the result is the network's sag
+        response (pre-fault ~1 pu), which is load-independent and always
+        converges. Restores the feeder afterwards."""
+        names = []
+        i = dss.Loads.First()
+        while i:
+            names.append(dss.Loads.Name()); i = dss.Loads.Next()
+        for nm in names:
+            dss.Text.Command(f"Edit Load.{nm} enabled=no")
+        spec = fault_bus if phases == 3 else f"{fault_bus}.1"
+        dss.Text.Command(f"New Fault.pyspa_sag bus1={spec} phases={phases} r={rfault}")
+        dss.Solution.Solve()
+        conv = dss.Solution.Converged()
+        acc = {}
+        for nm, val in zip(dss.Circuit.AllNodeNames(), dss.Circuit.AllBusMagPu()):
+            acc.setdefault(nm.split(".")[0].lower(), []).append(val)
+        retained = {b: min(xs) for b, xs in acc.items()}   # worst phase per bus
+        self._restore_base()
+        return retained, conv
+
+    def voltage_sag(self, fault_bus, phases=3, rfault=0.0001, sag_threshold=0.9):
+        """Retained voltage at every bus for a bolted fault at `fault_bus`
+        (phases=3 for a three-phase fault, 1 for single-line-to-ground). Buses
+        electrically close to the fault sag deepest; a bus on a dead-end lateral
+        retains its tap-point voltage. Flags every bus whose retained voltage
+        falls below `sag_threshold` (0.9 pu = the usual sag limit)."""
+        retained, conv = self._retained_voltages(fault_bus, phases, rfault)
+        rows = [{"bus": b, "retained": v, "sag": v < sag_threshold}
+                for b, v in retained.items()]
+        rows.sort(key=lambda r: r["retained"])
+        n_sag = sum(1 for r in rows if r["sag"])
+        return {"ok": conv, "fault_bus": fault_bus.lower(), "phases": phases,
+                "sag_threshold": sag_threshold, "n_buses": len(rows),
+                "n_sagged": n_sag,
+                "min_retained": rows[0]["retained"] if rows else None,
+                "rows": rows}
+
+    def sag_area_of_vulnerability(self, monitor_bus, threshold=0.9, phases=3,
+                                  rfault=0.0001):
+        """Area of vulnerability for a sensitive load at `monitor_bus`: fault each
+        bus in turn and record the voltage the monitor retains. The fault
+        locations that drag the monitor below `threshold` are its vulnerable area
+        — the part of the feeder where a fault would trip or disturb that load."""
+        mb = monitor_bus.lower()
+        src = self._source_bus()
+        buses = [b.lower() for b in dss.Circuit.AllBusNames() if b.lower() != src]
+        rows = []
+        for fb in buses:
+            retained, conv = self._retained_voltages(fb, phases, rfault)
+            rv = retained.get(mb)
+            if rv is None:
+                continue
+            rows.append({"fault_bus": fb, "retained_at_monitor": rv,
+                         "vulnerable": rv < threshold, "converged": conv})
+        rows.sort(key=lambda r: r["retained_at_monitor"])
+        n_vuln = sum(1 for r in rows if r["vulnerable"])
+        return {"ok": True, "monitor_bus": mb, "threshold": threshold,
+                "phases": phases, "n_fault_locations": len(rows),
+                "n_vulnerable": n_vuln,
+                "vulnerable_fraction": (n_vuln / len(rows)) if rows else 0.0,
+                "rows": rows}
+
     def _line_rated(self):
         i = dss.Lines.First()
         while i:
